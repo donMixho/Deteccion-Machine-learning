@@ -46,7 +46,8 @@
       } else if (nombre) {
         nombre.textContent = "";
       }
-      if (form) form.querySelectorAll(".solo-video").forEach(function (el) { el.hidden = !esVideo; });
+      // Solo el archivo principal decide (la cara B de una bandeja siempre es foto)
+      if (form && input.name === "archivo") form.querySelectorAll(".solo-video").forEach(function (el) { el.hidden = !esVideo; });
     }
     input.addEventListener("change", actualizar);
     ["dragenter", "dragover"].forEach(function (ev) {

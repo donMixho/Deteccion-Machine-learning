@@ -45,7 +45,7 @@ def panel():
         tipos=Counter(e["tipo"] for e in empresas if e["tipo"] != "plataforma"),
         usuarios_activos=valor("SELECT COUNT(*) FROM usuarios WHERE activo = 1"),
         analisis_mes=valor("SELECT COUNT(*) FROM analisis WHERE creado_en >= ?", (desde,)),
-        manzanas_mes=valor("SELECT SUM(total) FROM analisis WHERE estado = 'listo' AND creado_en >= ?", (desde,)),
+        manzanas_mes=valor("SELECT SUM(total) FROM v_muestras WHERE creado_en >= ?", (desde,)),
         certificados_mes=valor("SELECT COUNT(*) FROM lotes WHERE estado = 'aprobado' AND revisado_en >= ?", (desde,)),
         grafico=graficos.columnas(serie, cada=2), serie=serie,
         solicitudes=todos("""SELECT s.*, e.nombre AS empresa_nombre, e.plan AS plan_actual, u.nombre AS usuario_nombre

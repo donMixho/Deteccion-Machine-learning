@@ -17,18 +17,23 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from ultralytics import YOLO
-
 from src.utils.config import RAIZ, Config, cargar_config
 from src.utils.s3_helper import subir_resultados
 from src.vision.calibrador import estimar_diametro_mm
 from src.vision.clasificador import COLORES_BGR, NO_PASA, clasificar, es_danada, usar_regla_pudricion
+from src.vision.modelos import modelo_en_uso, nuevo_modelo, version_modelo
 from src.vision.panel import dibujar_caja, dibujar_linea_conteo, dibujar_panel
 
 MODELO_DEFAULT = "yolo26n.pt"
 CONF_DEFAULT = 0.18   # confianza mínima: más baja capta manzanas inclinadas o parcialmente giradas
 CONF_FOTO_DEFAULT = 0.35  # Seleccionado con images/valid; ajustable desde el panel.
 IOU_FOTO_DEFAULT = 0.35
+# Conteo en fotos (ver motivos_descarte)
+FRACCION_VISIBLE_MIN = 0.80  # manzana tocando el borde con menos de esto visible: cortada, no se cuenta
+AREA_PRIMER_PLANO = 0.50     # caja que ocupa media foto o más: es el sujeto (primer plano), se cuenta igual
+COBERTURA_DUPLICADA = 0.70   # caja tapada en esta fracción por cajas más seguras: duplicada o "entre" dos manzanas
+                             # (elegido en valid con scripts/calibrar_conteo.py; 0.6-0.9 da casi lo mismo)
+LADO_GRILLA = 512            # resolución de la grilla donde se mide la cobertura
 IOU_NMS = 0.45        # NMS más estricto: una sola caja por manzana aunque estén juntas en el centro
 TRACKER_CFG = RAIZ / "config" / "bytetrack_apple.yaml"   # ByteTrack con track_buffer=60
 CSV_SALIDA = RAIZ / "data" / "02_processed" / "metricas.csv"
@@ -109,6 +114,58 @@ def toca_borde(x1: int, y1: int, x2: int, y2: int, ancho: int, alto: int) -> boo
     return x1 <= 0 or y1 <= 0 or x2 >= ancho or y2 >= alto
 
 
+def fraccion_visible(x1: float, y1: float, x2: float, y2: float, ancho: int, alto: int) -> float:
+    """Fracción estimada de la manzana que queda dentro de la foto (1.0 = completa).
+
+    La manzana es casi redonda: si la caja toca el borde izquierdo o derecho, su diámetro real
+    es ~el alto de la caja y lo visible es ancho/alto (análogo para arriba/abajo).
+    """
+    w, h = x2 - x1, y2 - y1
+    if w <= 0 or h <= 0:
+        return 0.0
+    margen = max(2.0, 0.005 * max(ancho, alto))
+    fraccion = 1.0
+    if x1 <= margen or x2 >= ancho - margen:
+        fraccion = min(fraccion, w / h)
+    if y1 <= margen or y2 >= alto - margen:
+        fraccion = min(fraccion, h / w)
+    return fraccion
+
+
+def motivos_descarte(cajas, confs, ancho: int, alto: int,
+                     cobertura_max: float = COBERTURA_DUPLICADA,
+                     visible_min: float = FRACCION_VISIBLE_MIN) -> list:
+    """Por qué cada caja de una foto NO se cuenta (None = se cuenta).
+
+    - "duplicada": la caja queda cubierta (>= cobertura_max) por cajas más seguras ya aceptadas.
+      Son las cajas que el modelo dibuja entre dos manzanas de un montón, o una segunda caja
+      sobre la misma fruta. Se recorre de mayor a menor confianza.
+    - "cortada": la manzana toca el borde de la foto y se ve menos de visible_min de ella
+      (salvo que ocupe media foto: entonces es el sujeto de la foto y se cuenta).
+    Una manzana cortada sí ocupa su lugar (bloquea duplicados), aunque no se cuente.
+    """
+    cajas = np.asarray(cajas, dtype=np.float64).reshape(-1, 4)
+    motivos = [None] * len(cajas)
+    if not len(cajas):
+        return motivos
+    escala = min(1.0, LADO_GRILLA / max(ancho, alto))
+    ocupado = np.zeros((max(1, round(alto * escala)), max(1, round(ancho * escala))), dtype=bool)
+    for i in np.argsort(-np.asarray(confs, dtype=np.float64), kind="stable"):
+        x1, y1, x2, y2 = cajas[i]
+        gx1, gy1 = int(x1 * escala), int(y1 * escala)
+        gx2 = max(gx1 + 1, int(np.ceil(x2 * escala)))
+        gy2 = max(gy1 + 1, int(np.ceil(y2 * escala)))
+        zona = ocupado[gy1:gy2, gx1:gx2]
+        if zona.size and zona.mean() >= cobertura_max:
+            motivos[i] = "duplicada"
+            continue
+        ocupado[gy1:gy2, gx1:gx2] = True
+        primer_plano = (x2 - x1) * (y2 - y1) >= AREA_PRIMER_PLANO * ancho * alto
+        if not primer_plano and fraccion_visible(x1, y1, x2, y2, ancho, alto) < visible_min:
+            motivos[i] = "cortada"
+    return motivos
+
+
 AREA_MIN_PX = 3000
 ASPECTO_MIN = 0.50   # 0.60 descartaba manzanas inclinadas o vistas en perspectiva
 HUE_MAX_ROJO = 25.0
@@ -151,7 +208,8 @@ def medir_referencia(frame: np.ndarray, modelo: str, cfg: Config, conf: float = 
     equivalente al área segmentada (2*sqrt(area/pi)), la misma medida que usa
     `estimar_diametro_mm`, así px_por_mm = diametro_px / diametro_real_mm es coherente.
     """
-    res = YOLO(modelo).predict(frame, imgsz=cfg.imgsz, conf=conf, iou=IOU_NMS, verbose=False)[0]
+    with modelo_en_uso(modelo, cfg.formato_inferencia) as yolo:
+        res = yolo.predict(frame, imgsz=cfg.imgsz, conf=conf, iou=IOU_NMS, verbose=False)[0]
     mejor = None
     for caja in res.boxes.xyxy.cpu().numpy():
         x1, y1, x2, y2 = [int(v) for v in caja]
@@ -176,7 +234,7 @@ def procesar(fuente, modelo: str, cfg: Config, mostrar: bool = True,
     `al_frame(n_frame, frame_anotado)`: opcional, se llama con cada frame ya dibujado
     (la plataforma web lo usa para mostrar el progreso). Si devuelve True, se detiene.
     """
-    yolo = YOLO(modelo)
+    yolo = nuevo_modelo(modelo, cfg.formato_inferencia)   # propio: el tracker no se mezcla entre videos
     regla = usar_regla_pudricion(cfg, yolo.names.values())   # off si el modelo ya detecta el daño
     # Cámara (índice entero): en Windows DirectShow abre más rápido; si falla, backend por defecto
     cap = cv2.VideoCapture(fuente, cv2.CAP_DSHOW) if isinstance(fuente, int) else cv2.VideoCapture(fuente)
@@ -217,13 +275,19 @@ def procesar(fuente, modelo: str, cfg: Config, mostrar: bool = True,
                 break
             n_frame += 1
 
+            # agnostic_nms: una fruta no puede ser a la vez apple y damaged_apple (se contaría dos veces)
             res = yolo.track(frame, persist=True, imgsz=cfg.imgsz, conf=conf, iou=IOU_NMS,
-                             tracker=str(TRACKER_CFG), verbose=False)[0]
+                             agnostic_nms=True, tracker=str(TRACKER_CFG), verbose=False)[0]
             dibujos = []
             if res.boxes is not None and res.boxes.id is not None:
-                for caja, tid, cls in zip(res.boxes.xyxy.cpu().numpy(),
-                                          res.boxes.id.int().cpu().tolist(),
-                                          res.boxes.cls.int().cpu().tolist()):
+                xyxy = res.boxes.xyxy.cpu().numpy()
+                # Video: solo se descartan duplicadas; las cortadas entran al cuadro y se cuentan
+                # recién al cruzar la línea, ya completas.
+                motivos = motivos_descarte(xyxy, res.boxes.conf.cpu().numpy(), ancho, alto, visible_min=0.0)
+                for caja, tid, cls, motivo in zip(xyxy, res.boxes.id.int().cpu().tolist(),
+                                                  res.boxes.cls.int().cpu().tolist(), motivos):
+                    if motivo == "duplicada":
+                        continue
                     x1, y1, x2, y2 = [int(v) for v in caja]
                     x1, y1 = max(x1, 0), max(y1, 0)
                     w_caja, h_caja = x2 - x1, y2 - y1
@@ -298,24 +362,30 @@ def procesar(fuente, modelo: str, cfg: Config, mostrar: bool = True,
     print(f"CSV guardado en {csv_salida} | filas descartadas: {descartadas}")
     print(f"IDs vistos: {len(historial)} | contadas al cruzar la línea: {len(contadas)} | por categoría: {resumen}"
           f" | no pasa por pudrición/daño: {len(por_pudricion)}")
+    # Respaldo de auditoría: cada manzana contada, con la clase YOLO que más tuvo en su recorrido
+    detecciones = [{"id": tid, "categoria": cat,
+                    "clase": Counter(clase_hist[tid]).most_common(1)[0][0] if clase_hist[tid] else None}
+                   for tid, cat in contadas.items()]
     return {"ids_vistos": len(historial), "contadas": len(contadas), "categorias": resumen,
-            "pudricion": len(por_pudricion)}
+            "pudricion": len(por_pudricion), "modelo_version": version_modelo(modelo, cfg.formato_inferencia),
+            "conf": conf, "iou": IOU_NMS, "detecciones": detecciones}
 
 
 def predecir_foto(yolo, frame, cfg, conf=CONF_FOTO_DEFAULT,
                   iou=IOU_FOTO_DEFAULT, detalle=False):
     """Inferencia global y, opcionalmente, nueve zonas con solapamiento.
 
-    Las cajas se llevan a coordenadas de la foto y se fusionan con NMS
-    por clase. No se suman los conteos de las zonas.
+    Las cajas se llevan a coordenadas de la foto y se fusionan con NMS sin
+    distinguir clase (una fruta es apple o damaged_apple, no ambas). No se
+    suman los conteos de las zonas.
     """
     resultado = yolo.predict(frame, imgsz=cfg.imgsz, conf=conf, iou=iou,
-                             verbose=False)[0]
+                             agnostic_nms=True, verbose=False)[0]
     if not detalle or min(frame.shape[:2]) < 16:
         return resultado
 
     import torch
-    from torchvision.ops import batched_nms
+    from torchvision.ops import nms
 
     alto, ancho = frame.shape[:2]
     ancho_zona, alto_zona = round(ancho * 0.45), round(alto * 0.45)
@@ -326,7 +396,7 @@ def predecir_foto(yolo, frame, cfg, conf=CONF_FOTO_DEFAULT,
         for x in xs:
             zona = frame[y:y + alto_zona, x:x + ancho_zona]
             res = yolo.predict(zona, imgsz=cfg.imgsz, conf=conf, iou=iou,
-                               verbose=False)[0]
+                               agnostic_nms=True, verbose=False)[0]
             cajas = res.boxes.data.clone()
             # Una caja cortada por un borde interno puede duplicar un objeto.
             validas = torch.ones(len(cajas), dtype=torch.bool, device=cajas.device)
@@ -345,7 +415,7 @@ def predecir_foto(yolo, frame, cfg, conf=CONF_FOTO_DEFAULT,
 
     cajas = torch.cat(candidatas, dim=0)
     if len(cajas):
-        indices = batched_nms(cajas[:, :4], cajas[:, 4], cajas[:, 5].long(), iou)
+        indices = nms(cajas[:, :4], cajas[:, 4], iou)
         cajas = cajas[indices]
     resultado.update(boxes=cajas)
     return resultado
@@ -361,28 +431,47 @@ def procesar_imagen(ruta: str, modelo: str, cfg: Config, mostrar: bool = True,
     if frame is None:
         raise RuntimeError(f"No se pudo leer la imagen: {ruta}")
 
-    yolo = YOLO(modelo)
-    regla = usar_regla_pudricion(cfg, yolo.names.values())   # off si el modelo ya detecta el daño
-    res = predecir_foto(yolo, frame, cfg, conf=conf, iou=iou, detalle=detalle)
-    conteo, dibujos, pudricion = Counter(), [], 0
-    for n, (caja, cls) in enumerate(zip(res.boxes.xyxy.cpu().numpy(),
-                                        res.boxes.cls.int().cpu().tolist()), start=1):
+    with modelo_en_uso(modelo, cfg.formato_inferencia) as yolo:   # cargado una vez, compartido
+        nombres = dict(yolo.names)
+        res = predecir_foto(yolo, frame, cfg, conf=conf, iou=iou, detalle=detalle)
+    regla = usar_regla_pudricion(cfg, nombres.values())   # off si el modelo ya detecta el daño
+    alto_f, ancho_f = frame.shape[:2]
+    xyxy = res.boxes.xyxy.cpu().numpy()
+    confs = res.boxes.conf.cpu().numpy()
+    clases = res.boxes.cls.int().cpu().tolist()
+    motivos = motivos_descarte(xyxy, confs, ancho_f, alto_f)
+    # Respaldo de auditoría: TODAS las cajas del modelo, también las que no se contaron y por qué
+    detecciones = [{"caja": [round(float(v), 1) for v in caja], "clase": nombres[cls],
+                    "conf": round(float(c), 4), "motivo": motivo, "categoria": None}
+                   for caja, cls, c, motivo in zip(xyxy, clases, confs, motivos)]
+    conteo, dibujos, cortadas, pudricion = Counter(), [], [], 0
+    for caja, cls, motivo, registro in zip(xyxy, clases, motivos, detecciones):
+        if motivo == "duplicada":
+            continue
         x1, y1, x2, y2 = [int(v) for v in caja]
         x1, y1 = max(x1, 0), max(y1, 0)
+        if motivo == "cortada":
+            cortadas.append((x1, y1, x2, y2))
+            continue
         w_caja, h_caja = x2 - x1, y2 - y1
         carac = caracteristicas_roi(frame, x1, y1, x2, y2) if w_caja > 0 and h_caja > 0 else None
         if carac is None:
+            registro["motivo"] = "recorte_vacio"
             continue
         area_px, hue, sat, _, _, pct_defecto = carac
         diametro_mm = estimar_diametro_mm(area_px, cfg.px_por_mm)
         aspecto = min(w_caja, h_caja) / max(w_caja, h_caja)
-        categoria = clasificar(diametro_mm, hue, sat, aspecto, yolo.names[cls], cfg,
+        categoria = clasificar(diametro_mm, hue, sat, aspecto, nombres[cls], cfg,
                                usar_calibre=False,  # foto: no se conoce px/mm
                                pct_defecto=pct_defecto, regla_color=regla)
+        registro["categoria"] = categoria
         conteo[categoria] += 1
-        pudricion += es_danada([yolo.names[cls]], [pct_defecto], cfg, regla)
-        dibujos.append(((x1, y1, x2, y2), n, COLORES_BGR[categoria]))
+        pudricion += es_danada([nombres[cls]], [pct_defecto], cfg, regla)
+        dibujos.append(((x1, y1, x2, y2), len(dibujos) + 1, COLORES_BGR[categoria]))
 
+    # Se dibuja al final: las cajas no deben alterar los píxeles que se miden arriba
+    for x1, y1, x2, y2 in cortadas:   # en gris: se ve por qué no suma
+        cv2.rectangle(frame, (x1, y1), (x2, y2), (160, 160, 160), 2)
     for caja, n, color in dibujos:
         dibujar_caja(frame, caja, n, color)
     dibujar_panel(frame, conteo, cfg, lote, 0.0)
@@ -401,8 +490,10 @@ def procesar_imagen(ruta: str, modelo: str, cfg: Config, mostrar: bool = True,
         cv2.destroyAllWindows()
     total = len(dibujos)
     print(f"Manzanas detectadas en la foto: {total} | por categoría: {dict(conteo)}"
-          f" | no pasa por pudrición/daño: {pudricion}")
-    return {"ids_vistos": total, "contadas": total, "categorias": dict(conteo), "pudricion": pudricion}
+          f" | no pasa por pudrición/daño: {pudricion} | cortadas por el borde (no cuentan): {len(cortadas)}")
+    return {"ids_vistos": total, "contadas": total, "categorias": dict(conteo), "pudricion": pudricion,
+            "cortadas": len(cortadas), "modelo_version": version_modelo(modelo, cfg.formato_inferencia),
+            "conf": conf, "iou": iou, "detecciones": detecciones}
 
 
 def main() -> None:

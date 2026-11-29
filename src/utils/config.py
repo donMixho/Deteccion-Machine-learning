@@ -24,6 +24,7 @@ class Config:
     s3_prefix: str
     max_pct_defecto: float = 12.0
     regla_pudricion: str = "auto"   # "auto" | "si" | "no" (ver clasificador.usar_regla_pudricion)
+    formato_inferencia: str = "pt"  # "pt" | "onnx" | "openvino" (ver src/vision/modelos.py)
 
 
 def _modo_regla(valor) -> str:
@@ -50,6 +51,7 @@ def cargar_config(ruta: Path = CONFIG_PATH) -> Config:
         s3_prefix=str(datos.get("s3_prefix") or ""),
         max_pct_defecto=float(datos.get("max_pct_defecto", 12.0)),
         regla_pudricion=_modo_regla(datos.get("regla_pudricion", "auto")),
+        formato_inferencia=str(datos.get("formato_inferencia") or "pt").strip().lower(),
     )
 
 

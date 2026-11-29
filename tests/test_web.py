@@ -3,17 +3,23 @@
 Usan un analizador simulado (no cargan YOLO) y una carpeta de datos temporal.
     python -m unittest tests.test_web -v
 """
+import hashlib
 import io
+import json
 import re
 import shutil
+import sqlite3
 import tempfile
 import unittest
 from datetime import datetime
 from pathlib import Path
 
+import cv2
+import numpy as np
+
 from src.web import demo
 from src.web.app import create_app
-from src.web.db import conectar
+from src.web.db import conectar, inicializar
 from src.web.negocio import SENSIBILIDADES, ingreso_mensual, inicio_mes, nuevo_certificado
 
 
@@ -24,7 +30,23 @@ def analizador_falso(tipo, entrada, carpeta, sensibilidad, linea, etiqueta, al_p
     miniatura.write_bytes(b"miniatura")
     al_progreso(1.0)
     return {"contadas": 10, "ids_vistos": 12, "categorias": {"good": 6, "detalle": 3, "no_pasa": 1},
-            "pudricion": 1, "resultado": resultado, "miniatura": miniatura}
+            "pudricion": 1, "resultado": resultado, "miniatura": miniatura,
+            "modelo_version": "best.pt@0123456789ab", "conf": 0.35, "iou": 0.35,
+            "detecciones": [{"caja": [1.0, 2.0, 30.0, 40.0], "clase": "apple", "conf": 0.91, "motivo": None,
+                             "categoria": "good"},
+                            {"caja": [0.0, 5.0, 8.0, 40.0], "clase": "apple", "conf": 0.6, "motivo": "cortada",
+                             "categoria": None}]}
+
+
+def jpg(imagen) -> bytes:
+    return cv2.imencode(".jpg", imagen)[1].tobytes()
+
+
+def foto_nitida() -> bytes:
+    rng = np.random.default_rng(1)
+    base = cv2.GaussianBlur(rng.normal(0, 1, (300, 400)), (0, 0), 1.5)
+    return jpg(cv2.cvtColor(cv2.normalize(base, None, 40, 220, cv2.NORM_MINMAX).astype(np.uint8),
+                            cv2.COLOR_GRAY2BGR))
 
 
 class WebpayFalso:
@@ -478,6 +500,176 @@ class PruebaWeb(unittest.TestCase):
         self.assertIn("webpay3gint", c._url())
         with self.assertRaises(ValueError):
             ClienteWebpay(ambiente="produccion", comercio="", llave="")
+
+    # ------------------------------------------------------------ recepción por bandeja, calidad y auditoría
+    def lote_nuevo(self):
+        """Lote recién recibido, sin análisis, de la planta del operador demo."""
+        productor = self.uno("SELECT id FROM empresas WHERE nombre = 'Agrícola El Manzano'")["id"]
+        self.entrar("operador")
+        r = self.c.post("/lotes/nuevo", content_type="multipart/form-data", data={
+            "csrf": self.token(), "productor_id": productor, "variedad": "Gala", "linea": "1"})
+        return int(r.headers["Location"].rsplit("/", 1)[-1])
+
+    def analizador_por_caras(self, resultados):
+        """Cada llamada devuelve el siguiente (good, detalle, no_pasa) de la lista."""
+        pendientes = iter(resultados)
+
+        def analizar(tipo, entrada, carpeta, *args):
+            r = analizador_falso(tipo, entrada, carpeta, *args[:3], lambda p: None)
+            good, detalle, no_pasa = next(pendientes)
+            return {**r, "contadas": good + detalle + no_pasa,
+                    "categorias": {"good": good, "detalle": detalle, "no_pasa": no_pasa}, "pudricion": no_pasa}
+        self.app.extensions["cola"].analizador = analizar
+
+    def test_bandeja_cuenta_una_vez_con_el_dano_de_la_peor_cara(self):
+        lote_id = self.lote_nuevo()
+        # Cara A ve 1 "no pasa"; la cara B (fruta dada vuelta) ve 3. Peor cara: no pasa = 3 (no el promedio 2),
+        # con detalle = 3, buena = el resto (4). Y la bandeja suma 10 manzanas, no 20.
+        self.analizador_por_caras([(6, 3, 1), (4, 3, 3)])
+        r = self.c.post(f"/lotes/{lote_id}/bandeja", content_type="multipart/form-data", data={
+            "csrf": self.token(), "archivo_a": (io.BytesIO(b"x"), "bandeja1_a.jpg"),
+            "archivo_b": (io.BytesIO(b"y"), "bandeja1_b.jpg")})
+        self.assertEqual(r.status_code, 302)
+        caras = self.db().execute("SELECT bandeja, cara FROM analisis WHERE lote_id = ? ORDER BY cara",
+                                  (lote_id,)).fetchall()
+        self.assertEqual([c["cara"] for c in caras], ["A", "B"])
+        self.assertEqual(caras[0]["bandeja"], caras[1]["bandeja"])
+        lote = self.lote("id = ?", (lote_id,))
+        self.assertEqual((lote["total"], lote["buena"], lote["detalle"], lote["no_pasa"]), (10, 4, 3, 3))
+        self.assertEqual((lote["n_analisis"], lote["n_bandejas"], lote["estado"]), (2, 1, "por_aprobar"))
+        html = self.c.get(f"/lotes/{lote_id}").get_data(as_text=True)
+        self.assertIn("Bandeja 1", html)
+        self.assertIn("Consolidado (peor cara)", html)
+
+    def test_peor_cara_no_infla_el_conteo_ni_pasa_del_total(self):
+        # Caras con 13 y 8 manzanas (promedio 10,5): A = (0 buenas, 7 con detalle, 6 no pasa), B = (5, 2, 1).
+        # Peor cara: no pasa 6, con detalle 7 pero solo caben 4,5 -> buena 0. Redondear cada bandeja inflaba
+        # el conteo; dos bandejas iguales suman 21 (no 24) y las categorías cuadran con el total.
+        lote_id = self.lote_nuevo()
+        self.analizador_por_caras([(0, 7, 6), (5, 2, 1)] * 2)
+        for _ in range(2):
+            self.c.post(f"/lotes/{lote_id}/bandeja", content_type="multipart/form-data", data={
+                "csrf": self.token(), "archivo_a": (io.BytesIO(b"x"), "a.jpg"), "archivo_b": (io.BytesIO(b"y"), "b.jpg")})
+        lote = self.lote("id = ?", (lote_id,))
+        self.assertEqual((lote["total"], lote["buena"], lote["detalle"], lote["no_pasa"]), (21, 0, 9, 12))
+        self.assertIn("10,5", self.c.get(f"/lotes/{lote_id}").get_data(as_text=True))   # conteo exacto por bandeja
+
+    def test_peor_cara_toma_el_dano_de_cualquier_cara(self):
+        # El daño solo se ve en la cara B: con promedio se diluía a la mitad; con peor cara cuenta entero
+        lote_id = self.lote_nuevo()
+        self.analizador_por_caras([(10, 0, 0), (6, 0, 4)])
+        self.c.post(f"/lotes/{lote_id}/bandeja", content_type="multipart/form-data", data={
+            "csrf": self.token(), "archivo_a": (io.BytesIO(b"x"), "a.jpg"), "archivo_b": (io.BytesIO(b"y"), "b.jpg")})
+        lote = self.lote("id = ?", (lote_id,))
+        self.assertEqual((lote["total"], lote["buena"], lote["detalle"], lote["no_pasa"]), (10, 6, 0, 4))
+
+    def test_analisis_suelto_no_cambia_con_la_regla_de_bandejas(self):
+        lote_id = self.lote_nuevo()
+        self.analizador_por_caras([(6, 3, 1)])
+        self.c.post(f"/lotes/{lote_id}/analisis", content_type="multipart/form-data",
+                    data={"csrf": self.token(), "archivo": (io.BytesIO(b"x"), "bin.jpg")})
+        lote = self.lote("id = ?", (lote_id,))
+        self.assertEqual((lote["total"], lote["buena"], lote["detalle"], lote["no_pasa"]), (10, 6, 3, 1))
+
+    def test_bandeja_sin_cara_b_no_crea_nada(self):
+        lote_id = self.lote_nuevo()
+        r = self.c.post(f"/lotes/{lote_id}/bandeja", content_type="multipart/form-data", follow_redirects=True,
+                        data={"csrf": self.token(), "archivo_a": (io.BytesIO(b"x"), "a.jpg")})
+        self.assertIn("Falta la foto de la cara B", r.get_data(as_text=True))
+        self.assertEqual(self.uno("SELECT COUNT(*) AS n FROM analisis WHERE lote_id = ?", (lote_id,))["n"], 0)
+
+    def test_foto_borrosa_u_oscura_pide_repetir_y_no_se_analiza(self):
+        lote_id = self.lote_nuevo()
+        borrosa = jpg(np.full((300, 400, 3), 128, np.uint8))     # sin ningún borde
+        oscura = jpg(np.full((300, 400, 3), 10, np.uint8))
+        for contenido, texto in ((borrosa, "borrosa"), (oscura, "oscura")):
+            with self.subTest(texto=texto):
+                r = self.c.post(f"/lotes/{lote_id}/analisis", content_type="multipart/form-data",
+                                follow_redirects=True,
+                                data={"csrf": self.token(), "archivo": (io.BytesIO(contenido), "bin.jpg")})
+                self.assertIn(texto, r.get_data(as_text=True))
+        # Bandeja con la cara B borrosa: no queda ni la cara A
+        r = self.c.post(f"/lotes/{lote_id}/bandeja", content_type="multipart/form-data", follow_redirects=True,
+                        data={"csrf": self.token(), "archivo_a": (io.BytesIO(foto_nitida()), "a.jpg"),
+                              "archivo_b": (io.BytesIO(borrosa), "b.jpg")})
+        self.assertIn("cara B", r.get_data(as_text=True))
+        self.assertEqual(self.uno("SELECT COUNT(*) AS n FROM analisis WHERE lote_id = ?", (lote_id,))["n"], 0)
+        carpetas = list((self.datos / "analisis").iterdir())
+        self.assertFalse(any(not any(c.iterdir()) for c in carpetas))   # no quedan carpetas vacías
+
+    def test_cada_analisis_guarda_su_respaldo_de_auditoria(self):
+        lote_id = self.lote_nuevo()
+        contenido = foto_nitida()
+        self.c.post(f"/lotes/{lote_id}/analisis", content_type="multipart/form-data",
+                    data={"csrf": self.token(), "archivo": (io.BytesIO(contenido), "bin.jpg")})
+        a = self.uno("SELECT * FROM analisis WHERE lote_id = ?", (lote_id,))
+        self.assertEqual(a["estado"], "listo")
+        self.assertEqual(a["sha256_entrada"], hashlib.sha256(contenido).hexdigest())
+        self.assertEqual((a["modelo_version"], a["conf_usada"], a["iou_usado"]), ("best.pt@0123456789ab", 0.35, 0.35))
+        detecciones = json.loads(a["detecciones_json"])
+        self.assertEqual([d["motivo"] for d in detecciones], [None, "cortada"])
+        r = self.c.get(f"/analisis/{a['id']}/detecciones.json")
+        cuerpo = json.loads(r.get_data(as_text=True))
+        self.assertEqual(cuerpo["sha256_original"], a["sha256_entrada"])
+        self.assertEqual(len(cuerpo["detecciones"]), 2)
+        self.entrar_con("productor@santarosa.demo")            # otro productor: ni lo ve
+        self.assertEqual(self.c.get(f"/analisis/{a['id']}/detecciones.json").status_code, 404)
+
+    def test_el_certificado_exige_firma_del_jefe_de_planta(self):
+        lote = self.lote("estado = 'por_aprobar'")
+        self.entrar("operador")
+        r = self.c.post(f"/lotes/{lote['id']}/revisar", data={"csrf": self.token(), "accion": "aprobar"})
+        self.assertEqual(r.status_code, 403)
+        self.assertIsNone(self.lote("id = ?", (lote["id"],))["certificado"])
+        self.entrar("jefe_planta")
+        self.c.post(f"/lotes/{lote['id']}/revisar", data={"csrf": self.token(), "accion": "aprobar"})
+        aprobado = self.lote("id = ?", (lote["id"],))
+        jefe = self.uno("SELECT id FROM usuarios WHERE rol = 'jefe_planta' AND empresa_id = ?", (lote["packing_id"],))
+        self.assertEqual((aprobado["estado"], aprobado["revisado_por"]), ("aprobado", jefe["id"]))
+        self.assertIsNotNone(aprobado["revisado_en"])
+
+    def test_csv_del_lote_trae_bandejas_y_auditoria(self):
+        lote_id = self.lote_nuevo()
+        self.analizador_por_caras([(6, 3, 1), (4, 3, 3)])
+        self.c.post(f"/lotes/{lote_id}/bandeja", content_type="multipart/form-data", data={
+            "csrf": self.token(), "archivo_a": (io.BytesIO(b"x"), "a.jpg"), "archivo_b": (io.BytesIO(b"y"), "b.jpg")})
+        self.entrar("jefe_planta")
+        html = self.c.get(f"/lotes/{lote_id}").get_data(as_text=True)
+        self.assertIn(f"/lotes/{lote_id}/resultados.csv", html)
+        r = self.c.get(f"/lotes/{lote_id}/resultados.csv")
+        self.assertEqual(r.status_code, 200)
+        filas = r.get_data(as_text=True).lstrip("\ufeff").splitlines()
+        self.assertIn("sha256_original", filas[0])
+        self.assertEqual(len(filas), 4)                         # encabezado + cara A + cara B + consolidado
+        self.assertIn("peor cara A/B", filas[3])
+        self.assertIn(";10;4;3;3;", filas[3])
+        self.assertIn("best.pt@0123456789ab", filas[1])
+
+    def test_base_existente_se_migra_sin_perder_datos(self):
+        ruta = self.raiz / "vieja.db"
+        con = sqlite3.connect(ruta)
+        con.executescript("""
+            CREATE TABLE empresas (id INTEGER PRIMARY KEY AUTOINCREMENT, nombre TEXT NOT NULL, tipo TEXT NOT NULL,
+                rut TEXT, region TEXT, plan TEXT NOT NULL, lineas INTEGER NOT NULL DEFAULT 1,
+                activa INTEGER NOT NULL DEFAULT 1, creada_en TEXT NOT NULL);
+            CREATE TABLE analisis (id INTEGER PRIMARY KEY AUTOINCREMENT, lote_id INTEGER, empresa_id INTEGER NOT NULL,
+                usuario_id INTEGER NOT NULL, tipo TEXT NOT NULL, nombre_archivo TEXT NOT NULL,
+                archivo_entrada TEXT NOT NULL, archivo_resultado TEXT, miniatura TEXT,
+                estado TEXT NOT NULL DEFAULT 'en_cola', mensaje_error TEXT, sensibilidad INTEGER NOT NULL,
+                linea_conteo INTEGER, total INTEGER, buena INTEGER, detalle INTEGER, no_pasa INTEGER,
+                pudricion INTEGER, ids_vistos INTEGER, duracion_s REAL, creado_en TEXT NOT NULL, terminado_en TEXT);
+            INSERT INTO analisis (empresa_id, usuario_id, tipo, nombre_archivo, archivo_entrada, sensibilidad, estado,
+                                  total, buena, detalle, no_pasa, pudricion, creado_en)
+            VALUES (1, 1, 'foto', 'vieja.jpg', 'x', 65, 'listo', 7, 5, 1, 1, 0, '2026-01-01T00:00:00');
+        """)
+        con.close()
+        inicializar(ruta)
+        con = conectar(ruta)
+        columnas = {f["name"] for f in con.execute("PRAGMA table_info(analisis)")}
+        self.assertTrue({"sha256_entrada", "modelo_version", "conf_usada", "iou_usado", "detecciones_json",
+                         "bandeja", "cara"} <= columnas)
+        self.assertEqual(con.execute("SELECT total FROM v_muestras").fetchone()["total"], 7)
+        con.close()
 
 
 if __name__ == "__main__":

@@ -50,8 +50,11 @@
         </div>
       </section>
       <section class="tarjeta">
-        <div class="tarjeta-cab"><div><h2>2 · Foto o video de la línea</h2><p>Opcional ahora: también puedes subirlo después desde el detalle del lote.</p></div></div>
-        <div class="formulario">{{ ml.campos_archivo(niveles, linea_defecto, permite_video=PLANES[usuario.empresa_plan].video, requerido=false) }}</div>
+        <div class="tarjeta-cab"><div><h2>2 · Muestra: foto, video o bandeja</h2><p>Opcional ahora: también puedes subirla después desde el detalle del lote.</p></div></div>
+        <div class="formulario">
+          {{ ml.campos_archivo(niveles, linea_defecto, permite_video=PLANES[usuario.empresa_plan].video, requerido=false) }}
+          {{ ml.zona_foto('archivo_b', 'Cara B de la bandeja (opcional)', 'Si arriba subiste la foto de una bandeja, súbela aquí dada vuelta: el lote toma el daño de la peor cara.', requerido=false) }}
+        </div>
       </section>
       <div><button class="boton boton-primario boton-grande" type="submit">{{ icono('check') }}Recibir lote y analizar</button></div>
     </div>
@@ -62,6 +65,7 @@
         <li><strong>Video:</strong> cámara fija sobre la cinta, con las manzanas sueltas cruzando de lado a lado.</li>
         <li>Pon la <strong>línea de conteo</strong> donde todas las manzanas la crucen completas (50–80 %).</li>
         <li><strong>Foto:</strong> fruta bien iluminada y poco tapada; cada manzana visible cuenta una vez.</li>
+        <li><strong>Bandeja:</strong> saca la cara A y, dada vuelta la fruta, la cara B. Si una foto sale borrosa u oscura, el sistema pide repetirla.</li>
         <li>El <strong>calibre</strong> (65–80 mm) solo se mide en video con la cámara calibrada (botón «Calibrar» de la app de escritorio).</li>
         <li>El <strong>color</strong> se evalúa para variedades rojas (ajustable en <code>config.yaml</code>).</li>
       </ul>

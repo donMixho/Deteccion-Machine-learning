@@ -13,6 +13,7 @@ from pathlib import Path
 import cv2
 
 from src.utils.config import RAIZ
+from src.vision.modelos import sha256_archivo
 from src.web.analisis import ColaAnalisis, recalcular_estado_lote
 from src.web.db import conectar
 from src.web.negocio import SENSIBILIDADES, codigo_lote, nuevo_certificado
@@ -147,10 +148,11 @@ def sembrar(db_ruta: Path, datos: Path, analizador=None, avisar=print) -> bool:
                 shutil.copyfile(archivo, carpeta / f"entrada{archivo.suffix}")
             cur = con.execute(
                 """INSERT INTO analisis (lote_id, empresa_id, usuario_id, tipo, nombre_archivo, archivo_entrada,
-                                         sensibilidad, linea_conteo, creado_en) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                                         sensibilidad, linea_conteo, creado_en, sha256_entrada)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (lote_id, empresa_id, usuario_id, tipo, nombre,
                  f"analisis/{carpeta_id}/entrada{archivo.suffix}", SENSIBILIDADES[tipo]["normal"],
-                 50 if tipo == "video" else None, iso(momento)))
+                 50 if tipo == "video" else None, iso(momento), sha256_archivo(carpeta / f"entrada{archivo.suffix}")))
             con.commit()
             cola.procesar(cur.lastrowid)
             con.execute("UPDATE analisis SET creado_en = ?, terminado_en = ? WHERE id = ?",

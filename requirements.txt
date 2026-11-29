@@ -18,3 +18,8 @@ roboflow
 flask
 requests
 pytest
+# Inferencia rápida en CPU (formato_inferencia en config.yaml)
+onnx
+onnxruntime
+onnxslim
+openvino

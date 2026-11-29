@@ -23,6 +23,7 @@ Con el entorno ya instalado (ver [Instalación](#instalación)):
 Los comandos `python -m …` suponen el entorno activado (`.venv\Scripts\activate`). Sin activarlo, usa `.venv\Scripts\python.exe` en lugar de `python`.
 
 ## Novedades (noviembre 2026)
+- **Ajuste del etiquetado y del conteo (en curso):** el modelo contaba pantuflas como manzanas, inventaba manzanas en el centro de los montones y contaba las que salen cortadas en el borde de la foto. Ver [Ajuste del modelo: qué encontramos y qué cambiamos](#ajuste-del-modelo-qué-encontramos-y-qué-cambiamos).
 - **Modelo de 2 clases** (`apple` / `damaged_apple`): detecta las manzanas dañadas con F1 0,88, contra 0,34 de la regla de color, y además cuenta mejor (error medio en test: 0,583 contra 0,694). Ya es `models/best.pt`; el anterior quedó en `models/best_1clase.pt`. Ver [Resultados](#resultados).
 - **`regla_pudricion`** en `config.yaml`: en modo `auto`, la regla de color para pudrición se apaga cuando el modelo detecta el daño, porque confunde sombras con pudrición.
 - **Scripts nuevos:** `scripts/preparar_dataset_2clases.py`, `scripts/entrenar_2clases.py`, `python -m src.vision.validar_danio` y `python -m src.vision.comparar_modelos`, que arma comparaciones lado a lado como las de [Resultados](#resultados).
@@ -34,7 +35,161 @@ Los comandos `python -m …` suponen el entorno activado (`.venv\Scripts\activat
 - **Pagos con Webpay Plus:** el productor paga el plan Pro desde "Mi plan" (neto + IVA 19 %), y el plan se activa por 30 días. Ver [Pagos con Webpay](#pagos-con-webpay).
 - **Respaldo en S3:** al terminar un análisis, el resultado se sube a S3 si hay bucket configurado; si no, queda solo en local. Ver [Respaldo en S3](#respaldo-en-s3).
 - **Diseño corporativo:** paleta azul marino en modo claro y oscuro, y portada con menos texto.
-- **Pruebas:** 60 en total (22 nuevas de Webpay y S3). Ver [Pruebas](#pruebas).
+- **Recepción por bandeja, auditoría y velocidad:** dos fotos por bandeja (cara A y cara B, con el daño de la peor cara), chequeo de foto borrosa u oscura, respaldo de auditoría en cada análisis, CSV por lote y modelo cargado una sola vez con ONNX (2,45x más rápido, mismo conteo). Ver [Recepción por bandeja, auditoría y velocidad](#recepción-por-bandeja-auditoría-y-velocidad).
+- **Pruebas:** 96 en total. Ver [Pruebas](#pruebas).
+
+## Ajuste del modelo: qué encontramos y qué cambiamos
+*Trabajo de fines de noviembre de 2026. Las reglas de conteo ya están activas con el modelo actual. Los modelos reentrenados v2 y v3 **no se instalaron** (ver resultados).*
+
+### Los problemas que se veían
+1. **Contaba cosas que no son manzanas.** Una foto de pantuflas salía con manzanas "que no pasan".
+2. **En los montones inventaba manzanas.** Con pocas manzanas contaba bien, pero en el centro de un montón dibujaba cajas que no correspondían a ninguna manzana.
+3. **Contaba las manzanas cortadas por el borde de la foto.** Si una manzana salía a medias en la orilla, igual sumaba.
+
+### Por qué pasaba
+- **Nunca vio una foto sin manzanas.** Todas las fotos de entrenamiento tenían manzanas, así que el modelo no aprendió qué *no* es una manzana. Lo comprobamos con 23 fotos sin manzanas (pantuflas, zapatillas, tomates, naranjas, pimentones, una bola de bowling): el modelo actual vio "manzanas" en 15 de ellas, 179 en total.
+- **Faltaban etiquetas en los montones.** En las fotos del dataset 2 (montones, canastos, bandejas), muchas manzanas no tenían su caja dibujada. El modelo aprendió que "una manzana en medio de un montón es fondo", y se confundía justo ahí.
+- **Algunas cajas estaban corridas.** En 2 fotos las cajas no calzaban con las manzanas. Eso le enseña a dibujar cajas *entre* dos manzanas, que son las manzanas "fantasma" del centro.
+- **Una misma manzana podía contarse dos veces.** El detector podía marcarla a la vez como sana y como dañada, y el conteo sumaba ambas.
+- **En fotos no había filtro de borde.** Solo existía en video.
+
+### Qué cambiamos en el etiquetado
+- **Se agregaron 150 etiquetas faltantes.** El script `scripts/auditar_etiquetas.py` compara lo que ve el modelo con las etiquetas y propone las manzanas que nadie etiquetó: solo las que el modelo ve con mucha seguridad (60 % o más). Revisamos cada propuesta a mano y descartamos 13 que estaban mal (un queque, un pie de manzana, un perro, peras, un dedo, una cara, una papa). Esos rechazos quedan anotados en `rechazadas_revision.csv`.
+- **Se sacaron 2 fotos con cajas corridas** (`excluidas.csv`).
+- **Regla nueva: se etiqueta toda manzana visible, aunque esté cortada por el borde.** Antes eso era inconsistente: algunas cortadas tenían caja y otras no. Ahora el modelo las detecta todas, y es el *conteo* el que decide no sumarlas (ver más abajo). Así la decisión queda en una regla clara y ajustable, en vez de que el modelo tenga que adivinarla.
+- **Test no se tocó.** Es la vara para comparar el modelo nuevo con el anterior; si lo corrigiéramos con el mismo método, la comparación no sería justa.
+
+Todas las correcciones viven en `data/01_raw/correcciones_etiquetas/` como archivos CSV. Las etiquetas originales no se modifican: `scripts/preparar_dataset_2clases.py` aplica las correcciones al armar el dataset de entrenamiento.
+
+### Qué cambiamos en los datos
+- **151 fotos sin manzanas ("negativos")** en `data/01_raw/negativos/`: 128 de COCO128 (personas, calles, animales, objetos) y 23 de Pexels, elegidas porque confunden al modelo (pantuflas, zapatillas, tomates, naranjas, mandarinas, pimentones, una bola de bowling). Van con etiqueta vacía, que le dice al modelo "aquí no hay ninguna manzana". Quedan 115 en train y 28 en valid, y 8 se apartaron en test **solo para medir**: el modelo nunca las ve al entrenar. Las fuentes y licencias están en `data/01_raw/negativos/FUENTES.csv`.
+- **Se quitaron las fotos repetidas entre particiones.** 19 fotos de train eran casi idénticas a fotos de valid o test (la misma foto de stock con otro recorte). Con eso, valid y test medían en parte *memoria* y no *aprendizaje* (riesgo de sobreajuste). Ahora el preparador las detecta con una huella de imagen (dHash) y las saca de train.
+
+### Qué cambiamos en el conteo (fotos)
+Las reglas están en `motivos_descarte()` de `src/vision/detector.py`:
+
+| Regla | Qué hace | Por qué |
+|---|---|---|
+| **Una fruta, una caja** | Si dos cajas se pisan, queda una sola, sin importar si es "sana" o "dañada" (NMS sin clase) | Antes la misma manzana podía sumar dos veces |
+| **Duplicadas** | Una caja tapada en 70 % o más por cajas más seguras no se cuenta | Son las cajas "fantasma" entre dos manzanas de un montón |
+| **Cortadas por el borde** | Si la manzana toca el borde de la foto y se ve menos del 80 %, no se cuenta y se dibuja en **gris** | Para no sumar medias manzanas. Se dibuja para que se entienda por qué no sumó |
+| **Primer plano** | Si una manzana ocupa media foto o más, se cuenta aunque toque los bordes | Para que una foto de cerca de una sola manzana no dé 0 |
+
+Con pocas manzanas separadas, el conteo no cambia. En video se aplican las dos primeras reglas, pero no la del borde: en la cinta las manzanas entran cortadas y se cuentan recién al cruzar la línea, ya completas.
+
+El 70 % de "duplicadas" se eligió con valid usando `scripts/calibrar_conteo.py`; entre 60 % y 90 % el resultado casi no cambia. La confianza mínima se vuelve a calibrar con el mismo script cuando termina el reentrenamiento.
+
+### Cómo vamos a saber si mejoró
+- **Test** (36 fotos etiquetadas + 8 sin manzanas): se usa una sola vez, al final, para comparar con el modelo actual (mAP50 0,651 en esas 36 fotos).
+- **Las 8 fotos sin manzanas apartadas:** el modelo nuevo debería ver muy pocas o ninguna "manzana" en ellas.
+- **Las 58 fotos reales de Pexels:** nunca se usaron para entrenar. Si el modelo mejora en valid pero no aquí, es sobreajuste.
+- **Las curvas de entrenamiento:** si el error de train sigue bajando y el de valid empieza a subir, es sobreajuste. El entrenamiento se detiene solo si valid deja de mejorar por 15 épocas.
+
+**Resultados del modelo reentrenado (v2, `runs/detect/apple_2clases_v2`):**
+
+| En valid (umbral 0,25) | Modelo actual | v2 |
+|---|---|---|
+| Error medio de conteo por foto (todas) | 0,668 | **0,567** |
+| Fotos sin manzanas donde inventa manzanas | 11 de 29 | **0 de 29** |
+| Error en las fotos con manzanas | **0,569** | 0,654 |
+
+En valid, v2 arregla por completo el problema de las pantuflas. Pero **en las fotos reales que nunca vio pierde casi todas las manzanas**: `prueba_07_manzanas_apiladas` pasa de 17 a 0 detecciones, un cajón de manzanas amarillas de 26 a 0 y un canasto de 7 a 0. Aprendió a decir "no hay manzanas" demasiado seguido.
+
+La causa más probable son los negativos: el 18 % de train eran fotos sin manzanas (Ultralytics recomienda hasta un 10 %), y varias eran montones de naranjas y mandarinas, que se parecen mucho a un montón de manzanas amarillas o rojizas. Corregir un error así creó el error contrario. **Por eso v2 no se instaló, y `models/best.pt` sigue siendo el modelo anterior**, con las reglas nuevas de conteo, que sí están activas.
+
+**Resultados de v3** (`runs/detect/apple_2clases_v3`: negativos hasta el 10 %, sin montones de cítricos ni damascos). Se decidió con criterios fijados **antes** de ver los números, al umbral de la app (confianza 0,35) y en test, evaluado una sola vez: instalar solo si (1) no inventa ninguna manzana en las 8 fotos sin manzanas de test y (2) encuentra más manzanas etiquetadas que el modelo actual.
+
+| En test | Modelo actual | v3 |
+|---|---|---|
+| Fotos sin manzanas (8) con manzanas inventadas | 7 (57 manzanas) | 5 (50 manzanas) |
+| Fotos sin manzanas de valid (28) con manzanas inventadas | 10 (34) | 3 (3) |
+| Manzanas etiquetadas encontradas (recall, 36 fotos) | **93,5 %** (157/168) | 91,7 % (154/168) |
+
+**v3 no cumple ninguno de los dos criterios y no se instaló.**
+- **Lo que mejoró respecto de v2:** volvió a ver las manzanas de canastos y montones (por ejemplo, `prueba_07` vuelve a 18).
+- **Lo que mejoró respecto del modelo actual:** en valid inventa muchas menos manzanas, y deja de confundir la pantufla rosada y las zapatillas.
+- **Lo que no resolvió:** sigue confundiendo tomates (5), un montón de naranjas (14) y pimentones (29), casi igual que el modelo actual. Al sacar los montones de fruta parecida, no aprendió a distinguirlos.
+
+**Conclusión:** con estos datos hay un tira y afloja. Con muchos negativos parecidos el modelo deja de ver manzanas (v2); con pocos, sigue confundiendo fruta roja o naranja (v3). Salir de ahí requiere **más fotos con manzanas reales del caso de uso**, sobre todo montones y bandejas con todas las manzanas etiquetadas, junto a esos negativos difíciles. Para un caso de recepción con soporte fijo, también ayuda que en la bandeja solo haya manzanas.
+
+**Se descartó CLIP** (un modelo que verifica "¿esto es una manzana?") como filtro extra. Recorte por recorte, para eliminar el 79 % de las detecciones falsas descartaba también el 2,3 % de las manzanas reales. Por foto completa, anulaba frames reales de la cinta, porque son industriales y borrosos, distintos de las fotos de internet con que se entrenó CLIP.
+
+### ¿Hacen falta más imágenes?
+Sí, y esto pesa más que cualquier ajuste:
+- **50 a 100 fotos propias del caso real** (la cinta, los bins, la luz de la planta), con todas las manzanas etiquetadas, incluidas las cortadas.
+- **Fotos sin manzanas del mismo lugar:** el piso, las cajas vacías, las manos de los operarios y la pantufla que contaba.
+- **Más manzanas dañadas:** test tiene solo 10, muy pocas para medir bien el daño.
+- **Un video continuo con su conteo manual**, para validar el conteo en cinta (`validar_conteo`).
+
+### Cómo repetir todo
+```bash
+python scripts/auditar_etiquetas.py --hoja reports/auditoria   # propone correcciones + hojas para revisar a mano
+python scripts/preparar_dataset_2clases.py                     # aplica correcciones, negativos y quita duplicados
+python scripts/entrenar_2clases.py --nombre apple_2clases_v2   # reentrena (~1 hora en CPU)
+python scripts/calibrar_conteo.py --modelo runs/detect/apple_2clases_v2/weights/best.pt   # elige umbrales en valid
+python scripts/instalar_modelo.py --nombre apple_2clases_v2    # lo deja como models/best.pt (el anterior queda respaldado)
+```
+Antes de reentrenar, revisar las hojas que genera `auditar_etiquetas.py`: es una propuesta automática, y un error ahí el modelo lo aprende.
+
+## Recepción por bandeja, auditoría y velocidad
+
+### Muestra por bandeja: cara A y cara B
+Una foto desde arriba ve solo la mitad de cada manzana: un golpe o una pudrición en la parte de abajo no aparece. Por eso, en la recepción del lote se puede subir una **bandeja** con dos fotos: la **cara A** (como llega) y la **cara B** (la misma fruta dada vuelta).
+
+- Se suben juntas, desde "Recibir lote" (campo "Cara B") o desde el detalle del lote ("Agregar muestra por bandeja"). Si una de las dos falla, no se guarda ninguna: nunca queda una bandeja a medias.
+- **La bandeja cuenta una sola vez en el lote**: son las mismas manzanas fotografiadas dos veces, y sumarlas contaría el doble. Se usa la **regla conservadora de la peor cara** (vista `v_muestras` de `src/web/db.py`):
+
+  | Dato de la bandeja | Cómo se calcula | Por qué |
+  |---|---|---|
+  | Contadas | Promedio de las dos caras | El conteo no es daño; promediar reduce el error de conteo |
+  | No pasa | El **máximo** entre cara A y cara B | Un daño que solo se ve abajo no se diluye a la mitad |
+  | Con detalle | El **máximo** entre caras, sin pasarse de lo que queda | Mismo criterio |
+  | Buena | El resto | Así las categorías suman el total |
+
+  Ejemplo: cara A con 0 "no pasa" y cara B con 4. Con promedio daba 2; con peor cara da 4. Para la liquidación, un error hacia el lado del daño es preferible a uno que lo esconde.
+- El detalle del lote muestra cada bandeja con su cara A, su cara B y el consolidado.
+- Los valores de cada bandeja quedan con decimales (13 y 8 manzanas → 10,5 contadas) y se redondean **una sola vez, al sumar el lote**. Redondear cada bandeja por separado inflaba el conteo: 13 y 8 daban 12.
+
+Las vistas `v_muestras` (una fila por muestra: análisis suelto o bandeja) y `v_lotes` alimentan el detalle del lote, el panel de planta, el turno del operador y el panel del administrador, así que en todos lados una bandeja cuenta una vez.
+
+### Chequeo de calidad de la foto
+Antes de analizar, `src/vision/calidad.py` revisa que la foto no esté **borrosa o movida** ni **oscura**. Si falla, la rechaza con un mensaje que pide repetirla y no guarda nada.
+
+- **Nitidez:** detalle fino en horizontal y en vertical, y se toma el más débil de los dos. El Laplaciano clásico mezcla ambas direcciones y no detecta una foto movida: con él solo se detectaban 88 de 284. Se mide por zonas y se toma una de las más nítidas, así que un fondo desenfocado a propósito no hace fallar la foto.
+- **Brillo:** promedio de gris bajo 45 y, a la vez, sin ninguna zona clara.
+- **Calibración** (`python scripts/calibrar_calidad.py`): de 284 fotos reales pasan 283. La que no pasa es una foto de stock chica y blanda. De las mismas fotos desenfocadas, movidas u oscuras a propósito, se detectan el 100 %.
+- Un archivo que no se puede abrir como imagen no lo rechaza este chequeo: lo informa el análisis como "archivo dañado", igual que antes.
+
+### Respaldo de auditoría
+Cada análisis guarda, además del resultado:
+
+| Campo | Para qué |
+|---|---|
+| `sha256_entrada` | Huella del archivo original tal como se subió. Si alguien cambia la foto, la huella ya no coincide |
+| `modelo_version` | Pesos usados (`best.pt@<12 primeros caracteres del SHA-256>`) y el motor si no es PyTorch, por ejemplo `(onnx)` |
+| `conf_usada`, `iou_usado` | Umbrales de confianza y de NMS con que se contó |
+| `detecciones_json` | Todas las cajas del modelo: posición, clase, confianza, categoría y, si no se contó, por qué (`cortada`, `duplicada`, `recorte_vacio`) |
+
+Se ven en el detalle de cada análisis, y el JSON se descarga con el botón "Detecciones (JSON)". **El modelo no aprueba solo:** el certificado lo emite el jefe de planta, y queda registrado quién aprobó y cuándo. Hay una prueba que verifica que el operador no puede aprobar.
+
+Las bases de datos creadas con una versión anterior se actualizan solas al iniciar la web (`COLUMNAS_NUEVAS` en `src/web/db.py`), sin perder datos.
+
+### CSV por lote
+En el detalle del lote, "Descargar CSV" baja una fila por análisis: bandeja, cara, conteos, versión del modelo, umbrales y huella SHA-256. Después de cada cara B va una fila con el consolidado de la bandeja (peor cara). Lo pueden descargar los planes que incluyen CSV, igual que el CSV de la lista de lotes.
+
+### Velocidad: modelo cargado una vez y ONNX
+- **Carga única:** `src/vision/modelos.py` mantiene el modelo en memoria y lo vuelve a cargar solo si cambia el archivo, por ejemplo al instalar otro modelo. Antes cada foto pagaba la preparación del modelo (unos 2 segundos); ahora solo la primera. Medido de punta a punta en la web: primera foto 3,7 s, siguientes 0,16 s. El video usa una instancia propia, porque el tracker guarda estado entre cuadros y no debe mezclarse entre dos videos.
+- **ONNX / OpenVINO:** `python scripts/exportar_modelo.py --formato onnx --comparar` exporta el modelo y lo compara con PyTorch. Se elige en `config.yaml` → `formato_inferencia` (`pt`, `onnx` u `openvino`). Si falta el exportado, o es más viejo que `models/best.pt`, se usa el `.pt` y se avisa en la consola.
+
+| Motor (80 fotos, CPU AMD) | ms por foto | Velocidad | Mismas cajas que PyTorch |
+|---|---|---|---|
+| PyTorch | 27,7 | 1,00x | referencia |
+| **ONNX Runtime** (el configurado) | 11,3 | **2,45x** | 80/80 fotos |
+| OpenVINO | 16,2 | 1,71x | 80/80 fotos |
+
+El exportado debe ser de **tamaño dinámico**. Con tamaño fijo (416×416), las fotos que no son cuadradas se rellenan distinto que en PyTorch, y el conteo cambió en 24 de 94 fotos reales. Con tamaño dinámico coincide en 94/94. ONNX quedó configurado porque fue el más rápido aquí y funciona igual en procesadores Intel, AMD y ARM (como las instancias Graviton de EC2). OpenVINO puede ganar en procesadores Intel.
+
+Al instalar en otro equipo (por ejemplo EC2): `pip install -r requirements.txt` y después `python scripts/exportar_modelo.py --formato onnx --comparar`. `models/` no va en git.
 
 ## Objetivo del primer paso
 Construir un modelo de visión (YOLO) que **detecte y cuente manzanas sueltas** que pasan frente a una cámara, como en una cinta transportadora.
@@ -229,6 +384,7 @@ Modelo de 2 clases (el actual):
 python scripts/preparar_dataset_2clases.py    # arma data/02_processed/dataset_2clases (apple / damaged_apple)
 python scripts/entrenar_2clases.py            # unos 40 min en CPU
 ```
+El preparador ya aplica las correcciones de etiquetas, suma los negativos y saca de train las fotos repetidas de valid/test (ver [Ajuste del modelo](#ajuste-del-modelo-qué-encontramos-y-qué-cambiamos)).
 Usa la misma receta que el modelo anterior (`yolo26n.pt`, 50 épocas, `patience=15`, `imgsz=416`, `batch=16`, `seed=0`) y registra el entrenamiento en `mlflow.db`. Los pesos quedan en `runs/detect/apple_2clases*/weights/best.pt`; para usarlos, copiarlos a `models/best.pt`.
 
 Modelo de 1 clase (el anterior, como referencia):
@@ -350,9 +506,12 @@ python -m unittest discover -s tests -v    # o: python -m pytest tests -q
 | Archivo | Pruebas | Qué cubre |
 |---|---:|---|
 | `tests/test_foto_detalle.py` | 6 | Coordenadas y fusión de cajas del análisis de fotos por zonas |
-| `tests/test_web.py` | 38 | Roles y permisos, aislamiento entre empresas, CSRF, flujo de lote a certificado, cuotas, cambio de plan, CSV, manejo de errores y pagos con Webpay (con Transbank simulado) |
+| `tests/test_web.py` | 48 | Roles y permisos, aislamiento entre empresas, CSRF, flujo de lote a certificado, cuotas, cambio de plan, CSV, manejo de errores, pagos con Webpay (con Transbank simulado), bandejas cara A/B con la regla de la peor cara, rechazo de fotos borrosas u oscuras, respaldo de auditoría, firma del jefe de planta, CSV por lote y migración de bases antiguas |
+| `tests/test_calidad.py` | 7 | Chequeo de foto: nítida pasa; desenfocada, movida u oscura piden repetir; fondo oscuro con fruta iluminada pasa |
+| `tests/test_modelos.py` | 7 | Modelo cargado una sola vez, recarga al cambiar el archivo, instancia propia para video, uso del exportado y vuelta al `.pt` si falta o quedó viejo, versión del modelo |
 | `tests/test_s3.py` | 6 | Respaldo en S3: sin bucket, con bucket, S3 caído y cola de análisis con fallback local |
-| `tests/test_validar_fotos.py` | 1 | El validador omite las fotos sin etiqueta |
+| `tests/test_validar_fotos.py` | 1 | El validador omite las fotos sin etiqueta y no cuenta las manzanas etiquetadas cortadas por el borde |
+| `tests/test_conteo_foto.py` | 12 | Conteo en fotos: manzanas cortadas por el borde, cajas duplicadas o "entre" dos manzanas, primer plano y video |
 | `tests/test_clasificador.py` | 5 | Regla de pudrición según el modelo (`regla_pudricion`), daño por clase y lectura de `config.yaml` |
 | `tests/test_validar_danio.py` | 4 | Lectura de etiquetas, IoU, emparejamiento y métricas del evaluador de daño |
 
@@ -436,13 +595,13 @@ Las detecciones de más corresponden en su mayoría a **manzanas visibles que no
 ### Limitaciones
 - Solo 61 imágenes de cinta, todas del mismo video: la prueba es un buen indicio, no una garantía.
 - `valid` es en su mayoría de manzanas apiladas (178 de 190 imágenes), por lo que sus métricas reflejan poco la cinta.
-- Hay 12 imágenes casi duplicadas entre train y valid (fuga menor de datos).
+- Había fotos casi duplicadas entre train y valid/test (fuga de datos). Desde el ajuste de noviembre, el preparador saca de train las 19 que se repetían.
 - El conteo con tracking aún no se valida contra un conteo manual en un video continuo (el script `validar_conteo` ya existe; falta un video continuo con su conteo manual).
 - `images/test` mezcla 58 fotos sin etiqueta: no usar `yolo val split=test` hasta moverlas (ver [Datos](#datos)).
 - `valid` también se usa para elegir la mejor época del entrenamiento, así que sus métricas son algo optimistas. `test` tiene solo 10 manzanas dañadas: muy pocas para medir el daño.
 - Las manzanas dañadas vienen del dataset 2 (montones en cajas), no de la cinta.
 
-**Próximos pasos:** completar las etiquetas faltantes en cinta y re-entrenar, quitar duplicados, mover las fotos sin etiqueta fuera de `images/test`, sumar video propio de la cinta (con manzanas dañadas etiquetadas), armar un test con más manzanas dañadas, calibrar `px_por_mm` y validar el conteo contra un conteo manual (en un piloto, la plataforma web ya registra ese error en cada lote validado).
+**Próximos pasos:** terminar el reentrenamiento con las etiquetas corregidas y los negativos (en curso), mover las fotos sin etiqueta fuera de `images/test`, sumar video propio de la cinta (con manzanas dañadas etiquetadas), armar un test con más manzanas dañadas, calibrar `px_por_mm` y validar el conteo contra un conteo manual (en un piloto, la plataforma web ya registra ese error en cada lote validado).
 
 ## Metodología CRISP-DM
 1. **Comprensión del negocio:** automatizar el conteo y la clasificación de manzanas en plantas de embalaje. Primer paso: conteo. El modelo de negocio está en [MODELO_NEGOCIO.md](MODELO_NEGOCIO.md).
@@ -457,4 +616,4 @@ No clasifica variedad, no calcula peso real, no controla actuadores. El certific
 
 ## Licencias
 YOLO (ultralytics): AGPL-3.0, uso académico. Para cobrar por el servicio (ver [MODELO_NEGOCIO.md](MODELO_NEGOCIO.md)) hace falta la licencia Enterprise de Ultralytics, publicar el código bajo AGPL o cambiar de detector.
-Datos: Public Domain (dataset 1) y CC BY 4.0 (dataset 2, crédito a su autor en Roboflow). Fotos de prueba de Pexels: licencia de Pexels, con créditos en `images/test/images/FUENTES.md` y `FUENTES_ADICIONALES.md`.
+Datos: Public Domain (dataset 1) y CC BY 4.0 (dataset 2, crédito a su autor en Roboflow). Fotos de prueba de Pexels: licencia de Pexels, con créditos en `images/test/images/FUENTES.md` y `FUENTES_ADICIONALES.md`. Fotos sin manzanas (`data/01_raw/negativos/`): COCO128 (CC BY 4.0) y Pexels (licencia de Pexels), con fuente y huella SHA-256 de cada una en `FUENTES.csv`.

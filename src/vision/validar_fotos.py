@@ -17,7 +17,8 @@ from ultralytics import YOLO
 
 from src.utils.config import RAIZ, cargar_config
 from src.vision.detector import (
-    CONF_DEFAULT, CONF_FOTO_DEFAULT, IOU_NMS, IOU_FOTO_DEFAULT, caracteristicas_roi, predecir_foto,
+    AREA_PRIMER_PLANO, CONF_DEFAULT, CONF_FOTO_DEFAULT, FRACCION_VISIBLE_MIN, IOU_NMS, IOU_FOTO_DEFAULT,
+    caracteristicas_roi, fraccion_visible, motivos_descarte, predecir_foto,
 )
 
 EXTENSIONES = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
@@ -47,8 +48,7 @@ def leer_casos(split=None, manifiesto=None):
             if not etiqueta.exists():
                 sin_etiqueta += 1
                 continue
-            lineas = etiqueta.read_text(encoding="utf-8").splitlines()
-            casos.append((imagen, sum(bool(linea.strip()) for linea in lineas)))
+            casos.append((imagen, contar_etiquetas(imagen, etiqueta.read_text(encoding="utf-8"))))
         if sin_etiqueta:
             print(f"Aviso: se omiten {sin_etiqueta} fotos de {split} sin etiqueta (no hay conteo de referencia).")
     if not casos:
@@ -56,13 +56,36 @@ def leer_casos(split=None, manifiesto=None):
     return casos
 
 
-def contar_cajas(resultado, frame):
-    """Mismo descarte de recortes vacios que en procesar_imagen."""
+def contar_etiquetas(imagen, texto):
+    """Manzanas etiquetadas que la app debe contar: no cuenta las cortadas por el borde."""
+    frame = cv2.imdecode(np.fromfile(imagen, dtype=np.uint8), cv2.IMREAD_COLOR)
+    alto, ancho = frame.shape[:2]
     total = 0
-    for caja in resultado.boxes.xyxy.cpu().numpy():
+    for linea in texto.splitlines():
+        v = [float(x) for x in linea.split()[1:]]
+        if not v:
+            continue
+        if len(v) > 4:   # polígono
+            x1, x2, y1, y2 = min(v[0::2]), max(v[0::2]), min(v[1::2]), max(v[1::2])
+        else:
+            x1, x2, y1, y2 = v[0] - v[2] / 2, v[0] + v[2] / 2, v[1] - v[3] / 2, v[1] + v[3] / 2
+        x1, x2, y1, y2 = x1 * ancho, x2 * ancho, y1 * alto, y2 * alto
+        primer_plano = (x2 - x1) * (y2 - y1) >= AREA_PRIMER_PLANO * ancho * alto
+        total += primer_plano or fraccion_visible(x1, y1, x2, y2, ancho, alto) >= FRACCION_VISIBLE_MIN
+    return total
+
+
+def contar_cajas(resultado, frame):
+    """Mismo conteo que procesar_imagen: sin duplicadas, cortadas ni recortes vacíos."""
+    alto, ancho = frame.shape[:2]
+    xyxy = resultado.boxes.xyxy.cpu().numpy()
+    motivos = motivos_descarte(xyxy, resultado.boxes.conf.cpu().numpy(), ancho, alto)
+    total = 0
+    for caja, motivo in zip(xyxy, motivos):
         x1, y1, x2, y2 = [int(v) for v in caja]
         x1, y1 = max(x1, 0), max(y1, 0)
-        if x2 > x1 and y2 > y1 and caracteristicas_roi(frame, x1, y1, x2, y2) is not None:
+        if (motivo is None and x2 > x1 and y2 > y1
+                and caracteristicas_roi(frame, x1, y1, x2, y2) is not None):
             total += 1
     return total
 

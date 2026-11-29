@@ -20,8 +20,8 @@ def panel():
     pid, desde = usuario["empresa_id"], inicio_mes()
     mes = uno("""SELECT COUNT(*) AS n, SUM(a.total) AS total, SUM(a.buena) AS buena, SUM(a.detalle) AS detalle,
                         SUM(a.no_pasa) AS no_pasa, SUM(a.pudricion) AS pudricion
-                 FROM analisis a JOIN lotes l ON l.id = a.lote_id
-                 WHERE l.packing_id = ? AND a.estado = 'listo' AND a.creado_en >= ?""", (pid, desde))
+                 FROM v_muestras a JOIN lotes l ON l.id = a.lote_id
+                 WHERE l.packing_id = ? AND a.creado_en >= ?""", (pid, desde))
     validados = todos("SELECT total, conteo_manual FROM v_lotes WHERE packing_id = ? AND conteo_manual > 0", (pid,))
     error_medio = (sum(abs(v["total"] - v["conteo_manual"]) / v["conteo_manual"] for v in validados)
                    * 100 / len(validados)) if validados else None
@@ -30,8 +30,8 @@ def panel():
     filas = {r["d"]: dict(r) for r in todos(
         """SELECT substr(a.creado_en, 1, 10) AS d, SUM(a.buena) AS buena, SUM(a.detalle) AS detalle,
                   SUM(a.no_pasa) AS no_pasa
-           FROM analisis a JOIN lotes l ON l.id = a.lote_id
-           WHERE l.packing_id = ? AND a.estado = 'listo' AND a.creado_en >= ? GROUP BY d""",
+           FROM v_muestras a JOIN lotes l ON l.id = a.lote_id
+           WHERE l.packing_id = ? AND a.creado_en >= ? GROUP BY d""",
         (pid, dias[0].isoformat()))}
     datos_grafico = [(graficos.etiqueta_dia(d), filas.get(d.isoformat(), {})) for d in dias]
 
@@ -48,7 +48,7 @@ def panel():
                              ORDER BY creado_en""", (pid,)),
         por_linea=todos("""SELECT l.linea, COUNT(DISTINCT l.id) AS lotes, COALESCE(SUM(a.total), 0) AS total,
                                   COALESCE(SUM(a.buena), 0) AS buena
-                           FROM lotes l LEFT JOIN analisis a ON a.lote_id = l.id AND a.estado = 'listo'
+                           FROM lotes l LEFT JOIN v_muestras a ON a.lote_id = l.id
                            WHERE l.packing_id = ? AND l.creado_en >= ? GROUP BY l.linea ORDER BY l.linea""",
                         (pid, desde)))
 
@@ -60,8 +60,8 @@ def turno():
     hoy = date.today().isoformat()
     return render_template(
         "planta/turno.html",
-        hoy=uno("""SELECT COUNT(*) AS n, COALESCE(SUM(total), 0) AS total FROM analisis
-                   WHERE usuario_id = ? AND estado = 'listo' AND creado_en >= ?""", (usuario["id"], hoy)),
+        hoy=uno("""SELECT COUNT(*) AS n, COALESCE(SUM(total), 0) AS total FROM v_muestras
+                   WHERE usuario_id = ? AND creado_en >= ?""", (usuario["id"], hoy)),
         mis_analisis=todos("""SELECT a.*, l.codigo AS lote_codigo FROM analisis a LEFT JOIN lotes l ON l.id = a.lote_id
                               WHERE a.usuario_id = ? ORDER BY a.creado_en DESC, a.id DESC LIMIT 10""",
                            (usuario["id"],)),

@@ -67,7 +67,16 @@ CREATE TABLE IF NOT EXISTS analisis (
     total INTEGER, buena INTEGER, detalle INTEGER, no_pasa INTEGER, pudricion INTEGER, ids_vistos INTEGER,
     duracion_s        REAL,
     creado_en         TEXT NOT NULL,
-    terminado_en      TEXT
+    terminado_en      TEXT,
+    -- Auditoría: con qué se obtuvo el resultado y sobre qué archivo exacto
+    sha256_entrada    TEXT,
+    modelo_version    TEXT,
+    conf_usada        REAL,
+    iou_usado         REAL,
+    detecciones_json  TEXT,
+    -- Muestra por bandeja: dos fotos (cara A y cara B, dando vuelta la fruta) con el mismo código
+    bandeja           TEXT,
+    cara              TEXT CHECK (cara IN ('A','B'))
 );
 CREATE TABLE IF NOT EXISTS solicitudes (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -102,27 +111,78 @@ CREATE INDEX IF NOT EXISTS ix_lotes_productor ON lotes(productor_id);
 CREATE INDEX IF NOT EXISTS ix_lotes_exportadora ON lotes(exportadora_id, estado);
 CREATE INDEX IF NOT EXISTS ix_analisis_lote ON analisis(lote_id);
 CREATE INDEX IF NOT EXISTS ix_analisis_empresa ON analisis(empresa_id, creado_en);
+"""
 
--- Lote + nombres de las empresas + suma de sus análisis terminados
-CREATE VIEW IF NOT EXISTS v_lotes AS
+# Columnas agregadas después de la primera versión: (tabla, columna, definición). `inicializar` las
+# agrega a las bases existentes; las bases nuevas ya las traen en ESQUEMA.
+COLUMNAS_NUEVAS = [
+    ("empresas", "plan_vence", "TEXT"),
+    ("analisis", "sha256_entrada", "TEXT"),
+    ("analisis", "modelo_version", "TEXT"),
+    ("analisis", "conf_usada", "REAL"),
+    ("analisis", "iou_usado", "REAL"),
+    ("analisis", "detecciones_json", "TEXT"),
+    ("analisis", "bandeja", "TEXT"),
+    ("analisis", "cara", "TEXT CHECK (cara IN ('A','B'))"),
+]
+
+# Las vistas se recrean siempre (DROP + CREATE): así una base vieja toma la definición nueva.
+VISTAS = """
+DROP VIEW IF EXISTS v_lotes;
+DROP VIEW IF EXISTS v_muestras;
+
+-- Una fila por MUESTRA terminada: un análisis suelto, o una bandeja (cara A + cara B) que cuenta
+-- una sola vez (son las mismas manzanas fotografiadas dos veces). Regla conservadora de la PEOR CARA:
+--   total    = promedio de las dos caras (el conteo no es daño; promediar reduce el error de conteo)
+--   no_pasa  = el MÁXIMO entre caras: un daño que solo se ve abajo no se diluye a la mitad
+--   detalle  = el MÁXIMO entre caras, sin pasarse de lo que queda tras no_pasa
+--   buena    = el resto
+-- Los valores quedan con decimales (13 y 8 -> 10,5) y se redondean una sola vez, al sumar el lote:
+-- redondear cada bandeja por separado inflaba el total.
+CREATE VIEW v_muestras AS
+SELECT id, lote_id, empresa_id, usuario_id, creado_en, bandeja, n_caras, total,
+       CASE WHEN n_caras = 1 THEN buena_1 ELSE total - no_pasa - detalle END AS buena,
+       detalle, no_pasa, MIN(pudricion_max, no_pasa) AS pudricion
+FROM (SELECT *,
+             CASE WHEN n_caras = 1 THEN detalle_1
+                  ELSE MIN(detalle_max, MAX(total - no_pasa, 0)) END AS detalle
+      FROM (SELECT MIN(id) AS id, MIN(lote_id) AS lote_id, MIN(empresa_id) AS empresa_id,
+                   MIN(usuario_id) AS usuario_id, MIN(creado_en) AS creado_en, MIN(bandeja) AS bandeja,
+                   COUNT(*) AS n_caras, AVG(total) AS total,
+                   CASE WHEN COUNT(*) = 1 THEN MAX(no_pasa) ELSE MIN(MAX(no_pasa), AVG(total)) END AS no_pasa,
+                   MAX(detalle) AS detalle_max, MAX(pudricion) AS pudricion_max,
+                   MAX(buena) AS buena_1, MAX(detalle) AS detalle_1   -- análisis suelto: sus valores tal cual
+            FROM analisis
+            WHERE estado = 'listo'
+            GROUP BY COALESCE(bandeja, 'analisis-' || id)));
+
+-- Lote + nombres de las empresas + suma de sus muestras terminadas (redondeada a manzanas enteras)
+CREATE VIEW v_lotes AS
 SELECT l.*,
        k.nombre AS packing_nombre,
        p.nombre AS productor_nombre,
        x.nombre AS exportadora_nombre,
-       COUNT(a.id)                 AS n_analisis,
-       COALESCE(SUM(a.total), 0)   AS total,
-       COALESCE(SUM(a.buena), 0)   AS buena,
-       COALESCE(SUM(a.detalle), 0) AS detalle,
-       COALESCE(SUM(a.no_pasa), 0) AS no_pasa,
-       COALESCE(SUM(a.pudricion), 0) AS pudricion,
+       COALESCE(m.n_analisis, 0) AS n_analisis,
+       COALESCE(m.n_bandejas, 0) AS n_bandejas,
+       COALESCE(m.total, 0)      AS total,
+       COALESCE(m.buena, 0)      AS buena,
+       COALESCE(m.detalle, 0)    AS detalle,
+       COALESCE(m.no_pasa, 0)    AS no_pasa,
+       COALESCE(m.pudricion, 0)  AS pudricion,
        (SELECT a2.id FROM analisis a2 WHERE a2.lote_id = l.id AND a2.miniatura IS NOT NULL
         ORDER BY a2.id DESC LIMIT 1) AS ultimo_analisis_id
 FROM lotes l
 JOIN empresas k ON k.id = l.packing_id
 JOIN empresas p ON p.id = l.productor_id
 LEFT JOIN empresas x ON x.id = l.exportadora_id
-LEFT JOIN analisis a ON a.lote_id = l.id AND a.estado = 'listo'
-GROUP BY l.id;
+-- total = suma de las categorías ya redondeadas: así Buena + Con detalle + No pasa = total en el certificado
+-- (en un análisis suelto ya es así: cada manzana contada tiene una categoría).
+LEFT JOIN (SELECT lote_id, SUM(n_caras) AS n_analisis, COUNT(bandeja) AS n_bandejas,
+                  CAST(ROUND(SUM(buena)) AS INTEGER) + CAST(ROUND(SUM(detalle)) AS INTEGER)
+                  + CAST(ROUND(SUM(no_pasa)) AS INTEGER) AS total, CAST(ROUND(SUM(buena)) AS INTEGER) AS buena,
+                  CAST(ROUND(SUM(detalle)) AS INTEGER) AS detalle, CAST(ROUND(SUM(no_pasa)) AS INTEGER) AS no_pasa,
+                  CAST(ROUND(SUM(pudricion)) AS INTEGER) AS pudricion
+           FROM v_muestras WHERE lote_id IS NOT NULL GROUP BY lote_id) m ON m.lote_id = l.id;
 """
 
 
@@ -139,9 +199,11 @@ def inicializar(ruta: Path) -> None:
     try:
         con.execute("PRAGMA journal_mode = WAL")   # lecturas mientras el hilo de análisis escribe
         con.executescript(ESQUEMA)
-        # Bases creadas antes de los pagos: agrega la vigencia del plan
-        if "plan_vence" not in {f["name"] for f in con.execute("PRAGMA table_info(empresas)")}:
-            con.execute("ALTER TABLE empresas ADD COLUMN plan_vence TEXT")
+        for tabla, columna, definicion in COLUMNAS_NUEVAS:   # bases creadas con una versión anterior
+            if columna not in {f["name"] for f in con.execute(f"PRAGMA table_info({tabla})")}:
+                con.execute(f"ALTER TABLE {tabla} ADD COLUMN {columna} {definicion}")
+        con.executescript(VISTAS)
+        con.execute("CREATE INDEX IF NOT EXISTS ix_analisis_bandeja ON analisis(bandeja)")
         con.commit()
     finally:
         con.close()

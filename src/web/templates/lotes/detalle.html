@@ -12,6 +12,7 @@
     <p>{{ lote.variedad }} · {{ lote.productor_nombre }} → {{ lote.packing_nombre }}, línea {{ lote.linea }}</p>
   </div>
   <div class="acciones no-imprimir">
+    {% if permite_csv and lote.n_analisis %}<a class="boton" href="{{ url_for('lotes.exportar_csv_lote', lote_id=lote.id) }}">{{ icono('descargar') }}Descargar CSV</a>{% endif %}
     {% if lote.estado == 'aprobado' %}<button class="boton" type="button" onclick="window.print()">{{ icono('imprimir') }}Imprimir informe</button>{% endif %}
   </div>
 </div>
@@ -24,7 +25,7 @@
 <div class="rejilla rejilla-2-1">
   <section class="tarjeta">
     <div class="tarjeta-cab">
-      <div><h2>Resultado del lote</h2><p>Suma de {{ lote.n_analisis }} análisis terminado{{ 's' if lote.n_analisis != 1 }}.</p></div>
+      <div><h2>Resultado del lote</h2><p>Consolidado de {{ lote.n_analisis }} análisis terminado{{ 's' if lote.n_analisis != 1 }}{% if lote.n_bandejas %}: cada una de las {{ lote.n_bandejas }} bandeja{{ 's' if lote.n_bandejas != 1 }} cuenta una vez, con el daño de su peor cara{% endif %}.</p></div>
     </div>
     {% if lote.total %}
     <div class="resumen-cats">
@@ -58,6 +59,27 @@
   </section>
 </div>
 
+{% if bandejas %}
+<section class="tarjeta" style="margin-bottom: 16px;">
+  <div class="tarjeta-cab"><div><h2>Bandejas</h2><p>Cada bandeja se fotografía por las dos caras y cuenta una sola vez. Contadas: promedio de las caras (son las mismas manzanas). Daño: la peor cara, el mayor «No pasa» y «Con detalle» que se vea en cualquiera de las dos; el resto es «Buena».</p></div></div>
+  <div class="tabla-envoltura">
+  <table class="tabla">
+    <thead><tr><th>Bandeja</th><th>Cara</th><th class="num">Contadas</th><th class="num">Buena</th><th class="num">Con detalle</th><th class="num">No pasa</th></tr></thead>
+    <tbody>
+    {% for b in bandejas %}
+      {% for cara in ('A', 'B') %}{% set c = b.caras.get(cara) %}
+      <tr><td>{% if cara == 'A' %}Bandeja {{ b.numero }}{% endif %}</td><td>Cara {{ cara }}</td>
+        {% if c and c.estado == 'listo' %}<td class="num">{{ c.total|num }}</td><td class="num">{{ c.buena|num }}</td><td class="num">{{ c.detalle|num }}</td><td class="num">{{ c.no_pasa|num }}</td>
+        {% else %}<td class="num suave" colspan="4">{{ m.estado_analisis(c.estado) if c else '—' }}</td>{% endif %}</tr>
+      {% endfor %}
+      {% if b.consolidado %}<tr class="fuerte"><td></td><td>Consolidado (peor cara)</td><td class="num">{{ b.consolidado.total|num }}</td><td class="num">{{ b.consolidado.buena|num }}</td><td class="num">{{ b.consolidado.detalle|num }}</td><td class="num">{{ b.consolidado.no_pasa|num }}</td></tr>{% endif %}
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+</section>
+{% endif %}
+
 {% if lote.estado == 'aprobado' %}
 <section class="certificado" style="margin-bottom: 16px;">
   <div class="tarjeta-cab">
@@ -84,7 +106,8 @@
   <div class="tarjeta-cab">
     <div><h2>Validar y aprobar</h2>
       <p>Si contaste una muestra a mano, ingrésala: el sistema registra el error del modelo (sirve para validarlo y mejorarlo).
-        Al aprobar se emite el certificado y lo ven el productor y la exportadora.</p></div>
+        Al aprobar se emite el certificado y lo ven el productor y la exportadora. El modelo no aprueba solo:
+        la aprobación queda firmada con tu nombre y la fecha.</p></div>
   </div>
   <form class="formulario" method="post" action="{{ url_for('lotes.revisar', lote_id=lote.id) }}">
     {{ m.csrf() }}
@@ -117,7 +140,10 @@
   {% endfor %}
   {% if editable %}
   <div class="no-imprimir" style="border-top: 1px solid var(--borde); padding-top: 18px; margin-top: 8px;">
-    <h3 style="margin-bottom: 12px;">Agregar foto o video</h3>
+    <h3 style="margin-bottom: 4px;">Agregar muestra por bandeja (recomendado)</h3>
+    <p class="pequeno suave" style="margin-bottom: 12px;">Una foto de cada cara: el daño que queda abajo solo se ve al dar vuelta la fruta.</p>
+    {{ ml.form_bandeja(url_for('lotes.agregar_bandeja', lote_id=lote.id), niveles) }}
+    <h3 style="margin: 24px 0 12px;">Agregar foto o video suelto</h3>
     {{ ml.form_analisis(url_for('lotes.agregar_analisis', lote_id=lote.id), niveles, linea_defecto, permite_video=permite_video, boton='Analizar archivo') }}
   </div>
   {% endif %}

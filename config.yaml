@@ -18,6 +18,12 @@ regla_pudricion: auto
 # Fuente de video: 0 = webcam, o ruta a archivo de video
 fuente_video: 0
 
+# Motor de inferencia: pt (PyTorch), onnx (ONNX Runtime) u openvino (Intel). Medido en CPU AMD con 80 fotos:
+# onnx 2,45x y openvino 1,71x más rápido que pt, con las mismas cajas en 80/80 fotos. Requiere exportar
+# (python scripts/exportar_modelo.py --formato onnx --comparar); si falta el exportado o quedó más viejo
+# que models/best.pt, se usa el .pt y se avisa en la consola.
+formato_inferencia: onnx
+
 # Tamaño de imagen para YOLO (px, lado mayor); 416 en vez de 640: menos peso, sigue siendo RGB
 imgsz: 416
 

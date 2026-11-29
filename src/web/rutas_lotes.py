@@ -1,6 +1,7 @@
 """Lotes y análisis: vistas compartidas por todos los roles, filtradas según quién mira."""
 import csv
 import io
+import json
 import shutil
 import uuid
 from pathlib import Path
@@ -8,6 +9,8 @@ from pathlib import Path
 from flask import (Blueprint, Response, abort, current_app, flash, jsonify, redirect, render_template,
                    request, send_file, url_for)
 
+from src.vision.calidad import problema_archivo
+from src.vision.modelos import sha256_archivo
 from src.web import graficos
 from src.web.analisis import recalcular_estado_lote
 from src.web.auth import login_requerido, rol_requerido, usuario_actual
@@ -56,8 +59,12 @@ def puede_editar_lote(usuario, lote) -> bool:
             and lote["estado"] != "aprobado")
 
 
-def guardar_subida(archivo):
-    """Guarda el archivo subido en web_data/analisis/<id>/ y devuelve (tipo, ruta relativa, nombre)."""
+def guardar_subida(archivo, etiqueta=""):
+    """Guarda el archivo subido en web_data/analisis/<id>/.
+
+    Devuelve (tipo, ruta relativa, nombre, sha256, carpeta). Si es una foto borrosa u oscura, borra
+    lo guardado y lanza ValueError pidiendo repetirla. `etiqueta` nombra la foto en el mensaje
+    (p. ej. "de la cara B")."""
     nombre = (archivo.filename or "").strip()
     tipo = tipo_archivo(nombre)
     if tipo is None:
@@ -71,7 +78,33 @@ def guardar_subida(archivo):
     if destino.stat().st_size == 0:
         shutil.rmtree(carpeta, ignore_errors=True)
         raise ValueError("El archivo está vacío.")
-    return tipo, f"analisis/{carpeta_id}/entrada{ext}", nombre[:120]
+    if tipo == "foto":
+        problema = problema_archivo(destino)
+        if problema:
+            shutil.rmtree(carpeta, ignore_errors=True)
+            raise ValueError(f"La foto{etiqueta} «{nombre[:60]}» {problema}")
+    # Huella del archivo tal como llegó: prueba, ante un reclamo, que la evidencia no se cambió
+    return tipo, f"analisis/{carpeta_id}/entrada{ext}", nombre[:120], sha256_archivo(destino), carpeta
+
+
+def _registrar(subida, usuario, lote_id, nivel, linea_conteo, bandeja=None, cara=None) -> int:
+    tipo, ruta, nombre, sha256, _ = subida
+    sensibilidad = SENSIBILIDADES[tipo].get(nivel, SENSIBILIDADES[tipo]["normal"])
+    return get_db().execute(
+        """INSERT INTO analisis (lote_id, empresa_id, usuario_id, tipo, nombre_archivo, archivo_entrada,
+                                 sensibilidad, linea_conteo, creado_en, sha256_entrada, bandeja, cara)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (lote_id, usuario["empresa_id"], usuario["id"], tipo, nombre, ruta, sensibilidad,
+         int(linea_conteo) if tipo == "video" else None, ahora_iso(), sha256, bandeja, cara)).lastrowid
+
+
+def _encolar(ids, lote_id) -> None:
+    con = get_db()
+    if lote_id:
+        con.execute("UPDATE lotes SET estado = 'en_analisis' WHERE id = ? AND estado != 'aprobado'", (lote_id,))
+    con.commit()
+    for analisis_id in ids:
+        current_app.extensions["cola"].encolar(analisis_id)
 
 
 def crear_analisis(archivo, usuario, lote_id=None, nivel="normal", linea_conteo=LINEA_CONTEO_DEFECTO,
@@ -81,18 +114,30 @@ def crear_analisis(archivo, usuario, lote_id=None, nivel="normal", linea_conteo=
         raise ValueError("Elige una foto o un video.")
     if not permitir_video and tipo_archivo(archivo.filename) == "video":
         raise ValueError("Tu plan permite analizar fotos. El análisis de video es parte del plan Packing.")
-    tipo, ruta, nombre = guardar_subida(archivo)
-    sensibilidad = SENSIBILIDADES[tipo].get(nivel, SENSIBILIDADES[tipo]["normal"])
-    analisis_id = ejecutar(
-        """INSERT INTO analisis (lote_id, empresa_id, usuario_id, tipo, nombre_archivo, archivo_entrada,
-                                 sensibilidad, linea_conteo, creado_en)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-        (lote_id, usuario["empresa_id"], usuario["id"], tipo, nombre, ruta, sensibilidad,
-         int(linea_conteo) if tipo == "video" else None, ahora_iso()))
-    if lote_id:
-        ejecutar("UPDATE lotes SET estado = 'en_analisis' WHERE id = ? AND estado != 'aprobado'", (lote_id,))
-    current_app.extensions["cola"].encolar(analisis_id)
+    analisis_id = _registrar(guardar_subida(archivo), usuario, lote_id, nivel, linea_conteo)
+    _encolar([analisis_id], lote_id)
     return analisis_id
+
+
+def crear_bandeja(archivo_a, archivo_b, usuario, lote_id, nivel="normal") -> str:
+    """Muestra por bandeja: cara A y cara B (la misma fruta dada vuelta). Se registran las dos o
+    ninguna: si una foto falla (formato, borrosa, oscura), no queda una bandeja a medias."""
+    for archivo, cara in ((archivo_a, "A"), (archivo_b, "B")):
+        if not archivo or not archivo.filename:
+            raise ValueError(f"Falta la foto de la cara {cara}. Una bandeja necesita las dos caras.")
+        if tipo_archivo(archivo.filename) != "foto":
+            raise ValueError(f"La cara {cara} debe ser una foto (jpg, png, bmp o webp).")
+    subida_a = guardar_subida(archivo_a, " de la cara A")
+    try:
+        subida_b = guardar_subida(archivo_b, " de la cara B")
+    except ValueError:
+        shutil.rmtree(subida_a[4], ignore_errors=True)
+        raise
+    bandeja = uuid.uuid4().hex[:12]
+    ids = [_registrar(subida_a, usuario, lote_id, nivel, None, bandeja, "A"),
+           _registrar(subida_b, usuario, lote_id, nivel, None, bandeja, "B")]
+    _encolar(ids, lote_id)
+    return bandeja
 
 
 def _entero(texto, minimo=None, maximo=None):
@@ -182,8 +227,11 @@ def nuevo():
         if variedad not in VARIEDADES:
             errores.append("Elige la variedad.")
         archivo = request.files.get("archivo")
+        archivo_b = request.files.get("archivo_b")
         if archivo and archivo.filename and tipo_archivo(archivo.filename) is None:
             errores.append("El archivo debe ser una foto (jpg, png, bmp, webp) o un video (mp4, avi, mov, mkv, wmv, webm).")
+        if archivo_b and archivo_b.filename and not (archivo and archivo.filename):
+            errores.append("Subiste la cara B: sube también la cara A de la misma bandeja.")
         if errores:
             for e in errores:
                 flash(e, "error")
@@ -204,9 +252,13 @@ def nuevo():
         if archivo and archivo.filename:
             nivel, linea_conteo = _parametros_analisis()
             try:
-                crear_analisis(archivo, usuario, lote_id, nivel, linea_conteo,
-                               permitir_video=PLANES[usuario["empresa_plan"]]["video"])
-                flash("Lote recibido. El modelo está analizando el archivo.", "exito")
+                if archivo_b and archivo_b.filename:
+                    crear_bandeja(archivo, archivo_b, usuario, lote_id, nivel)
+                    flash("Lote recibido. El modelo está analizando las dos caras de la bandeja.", "exito")
+                else:
+                    crear_analisis(archivo, usuario, lote_id, nivel, linea_conteo,
+                                   permitir_video=PLANES[usuario["empresa_plan"]]["video"])
+                    flash("Lote recibido. El modelo está analizando el archivo.", "exito")
             except ValueError as e:
                 flash(f"Lote creado, pero el archivo no se pudo analizar: {e}", "error")
         else:
@@ -228,6 +280,7 @@ def detalle(lote_id):
                         JOIN usuarios u ON u.id = a.usuario_id WHERE a.lote_id = ?
                         ORDER BY a.creado_en DESC, a.id DESC""", (lote_id,))
     revisor = uno("SELECT nombre FROM usuarios WHERE id = ?", (lote["revisado_por"],)) if lote["revisado_por"] else None
+    bandejas = _bandejas(lote_id)
     pendientes = any(a["estado"] in ("en_cola", "procesando") for a in analisis)
     error_conteo = None
     if lote["conteo_manual"]:
@@ -239,7 +292,97 @@ def detalle(lote_id):
         puede_revisar=(usuario["rol"] == "jefe_planta" and lote["packing_id"] == usuario["empresa_id"]
                        and lote["estado"] in ("por_aprobar", "rechazado") and not pendientes and lote["total"] > 0),
         niveles=NIVELES_SENSIBILIDAD, linea_defecto=LINEA_CONTEO_DEFECTO,
-        permite_video=PLANES[usuario["empresa_plan"]]["video"])
+        permite_video=PLANES[usuario["empresa_plan"]]["video"], bandejas=bandejas,
+        permite_csv=PLANES[usuario["empresa_plan"]]["csv"])
+
+
+def _bandejas(lote_id: int) -> list:
+    """Cada bandeja del lote con sus dos caras y su consolidado de peor cara (el mismo de v_lotes)."""
+    caras = todos("""SELECT bandeja, cara, estado, total, buena, detalle, no_pasa FROM analisis
+                     WHERE lote_id = ? AND bandeja IS NOT NULL ORDER BY creado_en, id""", (lote_id,))
+    consolidado = {m["bandeja"]: m for m in todos(
+        "SELECT * FROM v_muestras WHERE lote_id = ? AND bandeja IS NOT NULL", (lote_id,))}
+    salida = {}
+    for c in caras:
+        b = salida.setdefault(c["bandeja"], {"bandeja": c["bandeja"], "numero": len(salida) + 1, "caras": {},
+                                             "consolidado": consolidado.get(c["bandeja"])})
+        b["caras"][c["cara"]] = c
+    return list(salida.values())
+
+
+@bp.route("/lotes/<int:lote_id>/bandeja", methods=["POST"])
+@rol_requerido("jefe_planta", "operador")
+def agregar_bandeja(lote_id):
+    usuario = usuario_actual()
+    lote = lote_visible(lote_id)
+    if not puede_editar_lote(usuario, lote):
+        abort(403)
+    nivel, _ = _parametros_analisis()
+    try:
+        crear_bandeja(request.files.get("archivo_a"), request.files.get("archivo_b"), usuario, lote_id, nivel)
+        flash("Bandeja recibida. El modelo está analizando la cara A y la cara B.", "exito")
+    except ValueError as e:
+        flash(str(e), "error")
+    return redirect(url_for("lotes.detalle", lote_id=lote_id))
+
+
+def _vacio(valor):
+    """Número para el CSV: vacío si no hay, entero sin decimales, y coma decimal para Excel en español."""
+    if valor is None:
+        return ""
+    if isinstance(valor, float) and valor.is_integer():
+        valor = int(valor)
+    return str(valor).replace(".", ",")
+
+
+@bp.route("/lotes/<int:lote_id>/resultados.csv")
+@login_requerido
+def exportar_csv_lote(lote_id):
+    """Resultado de cada análisis del lote, con los datos de auditoría y el consolidado por bandeja."""
+    usuario = usuario_actual()
+    lote = lote_visible(lote_id)
+    if not PLANES[usuario["empresa_plan"]]["csv"]:
+        flash("La descarga CSV es parte del plan Pro.", "info")
+        return redirect(url_for("lotes.detalle", lote_id=lote_id))
+    analisis = todos("SELECT * FROM analisis WHERE lote_id = ? ORDER BY creado_en, id", (lote_id,))
+    bandejas = {b["bandeja"]: b for b in _bandejas(lote_id)}
+    salida = io.StringIO()
+    escritor = csv.writer(salida, delimiter=";")   # ';' para Excel en español
+    escritor.writerow(["lote", "productor", "variedad", "estado_lote", "certificado", "analisis_id", "fecha",
+                       "tipo", "archivo", "bandeja", "cara", "estado", "total", "buena", "con_detalle", "no_pasa",
+                       "pct_buena", "modelo_version", "conf", "iou", "sha256_original"])
+    base = [lote["codigo"], lote["productor_nombre"], lote["variedad"], ESTADOS_LOTE[lote["estado"]],
+            lote["certificado"] or ""]
+
+    def conteos(d):
+        pct = str(porcentaje(d["buena"], d["total"])).replace(".", ",") if d["total"] else ""
+        return [_vacio(d["total"]), _vacio(d["buena"]), _vacio(d["detalle"]), _vacio(d["no_pasa"]), pct]
+
+    for a in analisis:
+        b = bandejas.get(a["bandeja"])
+        nombre_bandeja = f"Bandeja {b['numero']}" if b else ""
+        escritor.writerow(base + [a["id"], a["creado_en"][:16].replace("T", " "), a["tipo"], a["nombre_archivo"],
+                                  nombre_bandeja, a["cara"] or "", a["estado"]] + conteos(a)
+                          + [a["modelo_version"] or "", _vacio(a["conf_usada"]), _vacio(a["iou_usado"]),
+                             a["sha256_entrada"] or ""])
+        if b and a["cara"] == "B" and b["consolidado"]:   # tras la cara B: la fila consolidada de la bandeja
+            escritor.writerow(base + ["", "", "foto", "", nombre_bandeja, "peor cara A/B", "consolidado"]
+                              + conteos(b["consolidado"]) + ["", "", "", ""])
+    return Response("\ufeff" + salida.getvalue(), mimetype="text/csv",
+                    headers={"Content-Disposition": f"attachment; filename={lote['codigo']}_resultados.csv"})
+
+
+@bp.route("/analisis/<int:analisis_id>/detecciones.json")
+@login_requerido
+def detecciones(analisis_id):
+    """Respaldo de auditoría: cada caja del modelo con su clase, confianza y si se contó (y por qué no)."""
+    a = analisis_visible(analisis_id)
+    cuerpo = {"analisis_id": a["id"], "archivo": a["nombre_archivo"], "sha256_original": a["sha256_entrada"],
+              "modelo_version": a["modelo_version"], "conf": a["conf_usada"], "iou": a["iou_usado"],
+              "bandeja": a["bandeja"], "cara": a["cara"],
+              "detecciones": json.loads(a["detecciones_json"]) if a["detecciones_json"] else None}
+    return Response(json.dumps(cuerpo, ensure_ascii=False, indent=1), mimetype="application/json",
+                    headers={"Content-Disposition": f"attachment; filename=analisis_{a['id']}_detecciones.json"})
 
 
 @bp.route("/lotes/<int:lote_id>/analisis", methods=["POST"])

@@ -67,6 +67,36 @@
 </div>
 {%- endmacro %}
 
+{# Zona para una sola foto (cámara del celular en la estación) #}
+{% macro zona_foto(nombre, titulo, ayuda, requerido=true) -%}
+<label class="zona-archivo">
+  {{ icono('camara') }}
+  <div class="titulo">{{ titulo }}</div>
+  <div class="pequeno suave">{{ ayuda }}</div>
+  <input type="file" name="{{ nombre }}" accept="image/*" capture="environment"{% if requerido %} required{% endif %}>
+  <div class="nombre-archivo" aria-live="polite"></div>
+</label>
+{%- endmacro %}
+
+{# Muestra por bandeja: dos fotos de la misma fruta (cara A y, dada vuelta, cara B) #}
+{% macro form_bandeja(action, niveles) -%}
+<form class="formulario" method="post" action="{{ action }}" enctype="multipart/form-data" data-subida>
+  {{ m.csrf() }}
+  <div class="campos" style="grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));">
+    {{ zona_foto('archivo_a', 'Cara A', 'La bandeja como llega, vista desde arriba.') }}
+    {{ zona_foto('archivo_b', 'Cara B', 'La misma fruta dada vuelta.') }}
+  </div>
+  <div class="campos">
+    <div class="campo">
+      <label for="sensibilidad_bandeja">Sensibilidad del detector</label>
+      <select id="sensibilidad_bandeja" name="sensibilidad">{% for clave, texto in niveles.items() %}<option value="{{ clave }}">{{ texto }}</option>{% endfor %}</select>
+    </div>
+  </div>
+  <p class="pequeno suave">La bandeja cuenta una sola vez en el lote, con la regla de la peor cara: el daño es el mayor que se vea en cualquiera de las dos. Si una foto sale borrosa u oscura, se pide repetirla.</p>
+  <div><button class="boton boton-primario" type="submit">{{ icono('camara') }}Analizar bandeja</button></div>
+</form>
+{%- endmacro %}
+
 {# Un análisis: evidencia (foto o video anotado) + resultado #}
 {% macro item_analisis(a, puede_eliminar=false) -%}
 {% set url_resultado = url_for('lotes.archivo', analisis_id=a.id, cual='resultado') %}
@@ -95,7 +125,7 @@
   </div>
   <div>
     <div style="display: flex; justify-content: space-between; gap: 8px; align-items: center; flex-wrap: wrap;">
-      <h3>{{ m.tipo_archivo(a.tipo) }}</h3>
+      <h3>{{ m.tipo_archivo(a.tipo) }}{% if a.cara %} · Cara {{ a.cara }}{% endif %}</h3>
       {{ m.estado_analisis(a.estado) }}
     </div>
     <p class="pequeno suave" style="margin-top: 4px; overflow-wrap: anywhere;">{{ a.nombre_archivo }} · subido por {{ a.usuario_nombre }} el {{ a.creado_en|fecha }}</p>
@@ -115,11 +145,15 @@
       <div><dt>Por pudrición</dt><dd>{{ a.pudricion }}</dd></div>
       <div><dt>Sensibilidad</dt><dd>{{ a.sensibilidad }} %</dd></div>
       <div><dt>Tiempo de análisis</dt><dd>{{ a.duracion_s|duracion }}</dd></div>
+      {% if a.modelo_version %}<div><dt>Modelo</dt><dd class="mono" style="overflow-wrap: anywhere;">{{ a.modelo_version }}</dd></div>{% endif %}
+      {% if a.conf_usada is not none %}<div><dt>Confianza / NMS</dt><dd>{{ a.conf_usada }} / {{ a.iou_usado }}</dd></div>{% endif %}
     </dl>
     {% endif %}
+    {% if a.sha256_entrada %}<p class="pequeno suave" style="margin-top: 8px; overflow-wrap: anywhere;" title="Huella SHA-256 del archivo original: si el archivo cambia, la huella cambia">Huella del original (SHA-256): <span class="mono">{{ a.sha256_entrada }}</span></p>{% endif %}
     <div style="display: flex; gap: 8px; margin-top: 16px; flex-wrap: wrap;">
       <a class="boton boton-chico" href="{{ url_for('lotes.archivo', analisis_id=a.id, cual='entrada') }}" download>{{ icono('descargar') }}Original</a>
       {% if a.estado == 'listo' and a.archivo_resultado %}<a class="boton boton-chico" href="{{ url_resultado }}" download>{{ icono('descargar') }}Resultado</a>{% endif %}
+      {% if a.detecciones_json %}<a class="boton boton-chico" href="{{ url_for('lotes.detecciones', analisis_id=a.id) }}">{{ icono('descargar') }}Detecciones (JSON)</a>{% endif %}
       {% if puede_eliminar and a.estado not in ('en_cola', 'procesando') %}
       <form method="post" action="{{ url_for('lotes.eliminar_analisis', analisis_id=a.id) }}" class="en-linea" data-confirmar="¿Eliminar este análisis? También se borran sus archivos.">
         {{ m.csrf() }}<button class="boton boton-chico boton-peligro" type="submit">{{ icono('basura') }}Eliminar</button>

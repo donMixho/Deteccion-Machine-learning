@@ -4,6 +4,7 @@ La web no espera a que termine un video: guarda el análisis "en cola", el hilo 
 procesa con `src.vision.detector` (el mismo de la app de escritorio) y la página
 consulta el estado por /api/analisis/<id>.
 """
+import json
 import queue
 import threading
 import time
@@ -171,14 +172,19 @@ class ColaAnalisis:
                                     fila["linea_conteo"] or 50, fila["lote_codigo"] or "Análisis rápido",
                                     lambda p: self.progreso.__setitem__(analisis_id, p))
                 cat = r.get("categorias", {})
+                detecciones = r.get("detecciones")
                 con.execute(
                     """UPDATE analisis SET estado = 'listo', total = ?, buena = ?, detalle = ?, no_pasa = ?,
                        pudricion = ?, ids_vistos = ?, archivo_resultado = ?, miniatura = ?, duracion_s = ?,
-                       terminado_en = ?, mensaje_error = NULL WHERE id = ?""",
+                       terminado_en = ?, mensaje_error = NULL, modelo_version = ?, conf_usada = ?, iou_usado = ?,
+                       detecciones_json = ? WHERE id = ?""",
                     (int(r["contadas"]), int(cat.get("good", 0)), int(cat.get("detalle", 0)),
                      int(cat.get("no_pasa", 0)), int(r.get("pudricion", 0)), int(r.get("ids_vistos", 0)),
                      self._relativa(r.get("resultado")), self._relativa(r.get("miniatura")),
-                     round(time.perf_counter() - inicio, 2), ahora_iso(), analisis_id))
+                     round(time.perf_counter() - inicio, 2), ahora_iso(), r.get("modelo_version"),
+                     r.get("conf"), r.get("iou"),
+                     None if detecciones is None else json.dumps(detecciones, ensure_ascii=False, separators=(",", ":")),
+                     analisis_id))
             except Exception as e:   # noqa: BLE001 - el error se muestra en la página del análisis
                 traceback.print_exc()
                 con.execute("UPDATE analisis SET estado = 'error', mensaje_error = ?, terminado_en = ? WHERE id = ?",
