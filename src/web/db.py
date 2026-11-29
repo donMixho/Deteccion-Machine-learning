@@ -16,9 +16,11 @@ from pathlib import Path
 
 from flask import current_app, g
 
-# Roles: admin y trabajador son los únicos con acceso. productor y exportador quedan como roles
-# legados (bases anteriores) sin acceso a la web. jefe_planta -> admin, operador -> trabajador.
-ROLES_BD = ("admin", "trabajador", "productor", "exportador")
+# Roles: la base acepta exactamente admin y trabajador. En una base anterior, jefe_planta -> admin y
+# operador -> trabajador; productor y exportador (roles legados, sin acceso) se aceptan SOLO mientras
+# quede algún usuario con ellos: cuando no queda ninguno, la restricción se cierra a los 2 roles.
+ROLES_BD = ("admin", "trabajador")
+ROLES_LEGADOS = ("productor", "exportador")
 ROLES_MIGRADOS = {"jefe_planta": "admin", "operador": "trabajador"}
 
 ESQUEMA = """
@@ -39,7 +41,7 @@ CREATE TABLE IF NOT EXISTS usuarios (
     nombre        TEXT NOT NULL,
     email         TEXT NOT NULL UNIQUE COLLATE NOCASE,
     clave_hash    TEXT NOT NULL,
-    rol           TEXT NOT NULL CHECK (rol IN ('admin','trabajador','productor','exportador')),
+    rol           TEXT NOT NULL CHECK (rol IN ('admin','trabajador')),
     empresa_id    INTEGER NOT NULL REFERENCES empresas(id),
     activo        INTEGER NOT NULL DEFAULT 1,
     creado_en     TEXT NOT NULL,
@@ -413,27 +415,38 @@ def _columnas(con, tabla: str, postgres: bool) -> set:
 
 
 def _migrar_roles(con, postgres: bool) -> None:
-    """Bases de la versión con 5 roles: jefe_planta -> admin, operador -> trabajador.
+    """Deja la restricción del rol en admin y trabajador (+ los roles legados que aún tengan usuarios).
 
-    La restricción CHECK del rol cambia, y SQLite no permite modificarla: hay que rehacer la tabla
-    (se copian los datos tal cual, con los ids, así las referencias de lotes y análisis siguen válidas)."""
-    lista = ", ".join(f"'{r}'" for r in ROLES_BD)
+    Bases de la versión con 5 roles: jefe_planta -> admin, operador -> trabajador. SQLite no permite
+    cambiar un CHECK: se rehace la tabla copiando los datos con sus ids, así las referencias de lotes y
+    análisis siguen válidas. Idempotente: si la restricción ya es la que corresponde, no hace nada."""
+    presentes = {r[0] for r in con.execute("SELECT DISTINCT rol FROM usuarios")}
+    presentes = {ROLES_MIGRADOS.get(r, r) for r in presentes}
+    deseados = list(ROLES_BD) + [r for r in ROLES_LEGADOS if r in presentes]
+    lista = ", ".join(f"'{r}'" for r in deseados)
     caso = "CASE rol " + " ".join(f"WHEN '{v}' THEN '{n}'" for v, n in ROLES_MIGRADOS.items()) + " ELSE rol END"
+    por_migrar = any(r in ROLES_MIGRADOS for r in {r[0] for r in con.execute("SELECT DISTINCT rol FROM usuarios")})
+
     if postgres:
         definiciones = [f[0] for f in con.execute(
             """SELECT pg_get_constraintdef(oid) FROM pg_constraint
-               WHERE conrelid = 'usuarios'::regclass AND contype = 'c'""")]
-        if any("'trabajador'" in d for d in definiciones):
+               WHERE conrelid = 'usuarios'::regclass AND contype = 'c' AND conname = 'usuarios_rol_check'""")]
+        actuales = set(re.findall(r"'([a-z_]+)'", definiciones[0])) if definiciones else set()
+        if actuales == set(deseados) and not por_migrar:
             return
         con.execute("ALTER TABLE usuarios DROP CONSTRAINT IF EXISTS usuarios_rol_check")
         con.execute(f"UPDATE usuarios SET rol = {caso}")
         con.execute(f"ALTER TABLE usuarios ADD CONSTRAINT usuarios_rol_check CHECK (rol IN ({lista}))")
         return
+
     sql = con.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'usuarios'").fetchone()[0]
-    if "'trabajador'" in sql:
+    clausula = re.search(r"CHECK\s*\(\s*rol\s+IN\s*\(([^)]*)\)\s*\)", sql)
+    actuales = set(re.findall(r"'([a-z_]+)'", clausula.group(1))) if clausula else set()
+    if actuales == set(deseados) and not por_migrar:
         return
     nueva = re.sub(r"CHECK\s*\(\s*rol\s+IN\s*\([^)]*\)\s*\)", f"CHECK (rol IN ({lista}))", sql, count=1)
-    nueva = nueva.replace("CREATE TABLE usuarios", "CREATE TABLE usuarios_nueva", 1)
+    # Tras una reconstrucción anterior SQLite guarda el nombre entre comillas: CREATE TABLE "usuarios"
+    nueva = re.sub(r'CREATE TABLE\s+"?usuarios"?', "CREATE TABLE usuarios_nueva", nueva, count=1)
     nombres = [f["name"] for f in con.execute("PRAGMA table_info(usuarios)")]
     columnas = ", ".join(nombres)
     seleccion = ", ".join(f"{caso} AS rol" if c == "rol" else c for c in nombres)

@@ -13,7 +13,7 @@ import webbrowser
 
 from src.web.analisis import MODELO, analizar_con_yolo
 from src.web.app import create_app
-from src.web.demo import CLAVE_DEMO, CUENTAS_DEMO, reiniciar, sembrar
+from src.web.demo import CLAVE_DEMO, CUENTAS_DEMO, reiniciar, sembrar, sincronizar
 
 
 def main() -> None:
@@ -45,7 +45,11 @@ def main() -> None:
             print(f"  Aviso: falta {MODELO}; los lotes de demo se crean sin análisis.")
         creados = sembrar(app.config["DB_RUTA"], app.config["DATOS"],
                           analizador=analizar_con_yolo if MODELO.exists() else None)
-        print("  Datos de demo creados." if creados else "  Ya existían datos; se mantienen.")
+        if creados:
+            print("  Datos de demo creados.")
+        else:   # base de una versión anterior: cuentas al día, sin tocar lotes ni análisis
+            cambios = sincronizar(app.config["DB_RUTA"], app.config["DATOS"])
+            print("  Ya existían datos; se mantienen" + (" y se actualizaron las cuentas demo." if cambios else "."))
 
     pendientes = app.extensions["cola"].reanudar_pendientes()
     if pendientes:

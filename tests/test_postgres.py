@@ -115,9 +115,11 @@ class MigracionPostgresTests(unittest.TestCase):
             try:
                 self.assertEqual(dict(con.execute("SELECT id, rol FROM usuarios").fetchall()),
                                  {7: "admin", 8: "trabajador"})
-                with self.assertRaises(psycopg.errors.CheckViolation):   # los roles viejos ya no entran
-                    con.execute("INSERT INTO usuarios (nombre, email, clave_hash, rol, empresa_id, creado_en) "
-                                "VALUES ('X', 'x@x.cl', 'h', 'operador', 1, '2026')")
+                for rol in ("operador", "productor"):   # ni roles viejos ni legados: solo admin y trabajador
+                    with self.assertRaises(psycopg.errors.CheckViolation):
+                        con.execute("INSERT INTO usuarios (nombre, email, clave_hash, rol, empresa_id, creado_en) "
+                                    f"VALUES ('X', '{rol}@x.cl', 'h', '{rol}', 1, '2026')")
+                    con.rollback()
             finally:
                 con.close()
         finally:

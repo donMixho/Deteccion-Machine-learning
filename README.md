@@ -173,7 +173,7 @@ Trabajador recibe el lote  ->  YOLO lo analiza   ->  Admin revisa y aprueba   ->
 | Trabajador | trabajador@losrobles.demo | Recibe lotes y sube muestras (bandeja cara A/B, foto o video); ve solo los lotes de su planta |
 | Público | — | Verifica certificados en `/verificar` |
 
-- El jefe de planta y el operador de versiones anteriores pasan a admin y trabajador al iniciar la web.
+- El jefe de planta y el operador de versiones anteriores pasan a admin y trabajador al iniciar la web. Con la demo activa, una base demo anterior queda igual a la nueva: `jefe@` pasa a `admin@`, `operador@` a `trabajador@`, y se eliminan las cuentas demo de productor y exportadora. Los lotes no se tocan. Cuando no quedan usuarios con roles antiguos, la base acepta solo `admin` y `trabajador`.
 - Productor, exportadora y pagos con Webpay están **desactivados**: no hay ingreso ni rutas (responden 404). Los productores y exportadoras siguen como datos de cada lote. El código queda en `rutas_productor.py`, `rutas_exportador.py` y `rutas_pagos.py`, sin registrar.
 - Hay un segundo trabajador demo (`trabajador@valleverde.demo`, de otra planta) para probar que cada trabajador ve solo su planta.
 

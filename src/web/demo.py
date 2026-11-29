@@ -15,7 +15,7 @@ import cv2
 from src.utils.config import RAIZ
 from src.vision.modelos import sha256_archivo
 from src.web.analisis import ColaAnalisis, recalcular_estado_lote
-from src.web.db import conectar, reiniciar as reiniciar_bd
+from src.web.db import conectar, inicializar, reiniciar as reiniciar_bd
 from src.web.negocio import SENSIBILIDADES, codigo_lote, nuevo_certificado
 from werkzeug.security import generate_password_hash
 
@@ -198,6 +198,78 @@ def sembrar(db_ruta: Path, datos: Path, analizador=None, avisar=print) -> bool:
         return True
     finally:
         con.close()
+
+
+# Cuentas de la demo anterior (5 roles). Al migrar a 2 roles, los roles cambian solos (db._migrar_roles),
+# pero los correos no: estas tablas dejan una base demo existente igual a la demo nueva.
+CUENTAS_ANTERIORES = {"jefe@losrobles.demo": "admin", "operador@losrobles.demo": "trabajador"}
+CUENTAS_LEGADAS = ("admin@applevision.demo", "productor@elmanzano.demo", "comercial@andesfruit.demo",
+                   "productor@santarosa.demo")
+
+
+def sincronizar(db_ruta, datos: Path, avisar=print) -> list:
+    """Deja una base demo YA existente igual a la demo actual (idempotente). Solo toca correos .demo.
+
+    - Renombra las cuentas de la demo anterior (jefe@ -> admin@, operador@ -> trabajador@), con su historial.
+    - Crea las cuentas demo que falten (si su empresa existe).
+    - Elimina las cuentas demo legadas (productor, exportadora, admin de plataforma) y sus datos propios:
+      análisis rápidos sin lote (y sus archivos), solicitudes de plan y pagos. Si una aparece en el historial
+      de un lote (lo creó o lo revisó), se desactiva en vez de borrarse, para no romper ese historial.
+    Devuelve la lista de cambios hechos (vacía si la base ya estaba al día)."""
+    con = conectar(db_ruta)
+    cambios = []
+    try:
+        def id_de(email):
+            fila = con.execute("SELECT id FROM usuarios WHERE lower(email) = ?", (email,)).fetchone()
+            return fila[0] if fila else None
+
+        for viejo, rol in CUENTAS_ANTERIORES.items():
+            nuevo = CUENTAS_DEMO[rol]["email"]
+            uid = id_de(viejo)
+            if uid and not id_de(nuevo):
+                con.execute("UPDATE usuarios SET email = ?, rol = ?, activo = 1 WHERE id = ?", (nuevo, rol, uid))
+                cambios.append(f"{viejo} -> {nuevo} ({rol})")
+
+        clave = generate_password_hash(CLAVE_DEMO)
+        ahora = datetime.now().isoformat(timespec="seconds")
+        for c in [{"rol": rol, **d} for rol, d in CUENTAS_DEMO.items()] + OTRAS_CUENTAS:
+            if id_de(c["email"]):
+                continue
+            empresa = con.execute("SELECT id FROM empresas WHERE nombre = ?", (c["empresa"],)).fetchone()
+            if empresa is None:
+                continue
+            con.execute("""INSERT INTO usuarios (nombre, email, clave_hash, rol, empresa_id, creado_en)
+                           VALUES (?, ?, ?, ?, ?, ?)""", (c["nombre"], c["email"], clave, c["rol"], empresa[0], ahora))
+            cambios.append(f"creada {c['email']} ({c['rol']})")
+
+        for email in CUENTAS_LEGADAS:
+            uid = id_de(email)
+            if uid is None:
+                continue
+            en_lotes = con.execute("""SELECT 1 FROM lotes WHERE creado_por = ? OR revisado_por = ?
+                                      UNION SELECT 1 FROM analisis WHERE usuario_id = ? AND lote_id IS NOT NULL""",
+                                   (uid, uid, uid)).fetchone()
+            if en_lotes:
+                con.execute("UPDATE usuarios SET activo = 0 WHERE id = ?", (uid,))
+                cambios.append(f"desactivada {email} (aparece en el historial de un lote)")
+                continue
+            for (entrada,) in con.execute("SELECT archivo_entrada FROM analisis WHERE usuario_id = ? AND lote_id IS NULL",
+                                          (uid,)).fetchall():
+                carpeta = (Path(datos) / entrada).parent
+                if carpeta.parent == Path(datos) / "analisis":   # solo su propia carpeta
+                    shutil.rmtree(carpeta, ignore_errors=True)
+            for tabla in ("analisis", "solicitudes", "pagos"):
+                con.execute(f"DELETE FROM {tabla} WHERE usuario_id = ?", (uid,))
+            con.execute("DELETE FROM usuarios WHERE id = ?", (uid,))
+            cambios.append(f"eliminada {email}")
+        con.commit()
+    finally:
+        con.close()
+    if cambios:
+        inicializar(db_ruta)   # sin usuarios legados, la base pasa a aceptar solo admin y trabajador
+    for cambio in cambios:
+        avisar(f"  Demo actualizada: {cambio}")
+    return cambios
 
 
 if __name__ == "__main__":

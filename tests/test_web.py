@@ -163,16 +163,16 @@ class PruebaWeb(unittest.TestCase):
             with self.subTest(ruta=ruta):
                 self.entrar("admin")
                 self.assertEqual(self.c.get(ruta).status_code, 404)
-        # Un usuario productor de una base anterior no puede ingresar, aunque su clave sea correcta
+
+    def test_la_base_solo_acepta_los_dos_roles(self):
         con = self.db()
-        empresa = con.execute("SELECT id FROM empresas WHERE tipo = 'productor'").fetchone()[0]
-        con.execute("""INSERT INTO usuarios (nombre, email, clave_hash, rol, empresa_id, creado_en)
-                       VALUES ('P', 'p@legado.cl', ?, 'productor', ?, '2026-01-01')""",
-                    (generate_password_hash("demo1234"), empresa))
-        con.commit()
+        empresa = con.execute("SELECT id FROM empresas WHERE tipo = 'packing'").fetchone()[0]
+        for rol in ("productor", "exportador", "jefe_planta", "operador"):
+            with self.subTest(rol=rol), self.assertRaises(Exception):
+                con.execute("""INSERT INTO usuarios (nombre, email, clave_hash, rol, empresa_id, creado_en)
+                               VALUES ('X', ?, 'h', ?, ?, '2026')""", (f"{rol}@x.cl", rol, empresa))
+            con.rollback()
         con.close()
-        self.c.post("/salir", data={"csrf": self.token()})
-        self.assertEqual(self.entrar_con("p@legado.cl").status_code, 401)
 
     def test_trabajador_solo_ve_lotes_de_su_planta(self):
         propio = self.lote("packing_nombre = 'Packing Los Robles'")
@@ -520,7 +520,9 @@ class PruebaWeb(unittest.TestCase):
         self.assertIn("best.pt@0123456789ab", filas[1])
 
     def test_base_existente_se_migra_sin_perder_datos(self):
-        ruta = self.raiz / "vieja.db"
+        datos = self.raiz / "vieja"
+        datos.mkdir()
+        ruta = datos / "applevision.db"
         con = sqlite3.connect(ruta)
         con.executescript("""
             CREATE TABLE empresas (id INTEGER PRIMARY KEY AUTOINCREMENT, nombre TEXT NOT NULL, tipo TEXT NOT NULL,
@@ -542,11 +544,19 @@ class PruebaWeb(unittest.TestCase):
                 creado_en TEXT NOT NULL, ultimo_acceso TEXT);
             INSERT INTO empresas (nombre, tipo, plan, creada_en) VALUES ('P', 'packing', 'packing', '2026');
             INSERT INTO usuarios (id, nombre, email, clave_hash, rol, empresa_id, creado_en) VALUES
-                (7, 'J', 'j@x.cl', 'h', 'jefe_planta', 1, '2026'), (8, 'O', 'o@x.cl', 'h', 'operador', 1, '2026'),
-                (9, 'P', 'p@x.cl', 'h', 'productor', 1, '2026');
+                (7, 'J', 'j@x.cl', 'h', 'jefe_planta', 1, '2026'), (8, 'O', 'o@x.cl', 'h', 'operador', 1, '2026');
         """)
+        con.execute("INSERT INTO usuarios (id, nombre, email, clave_hash, rol, empresa_id, creado_en) "
+                    "VALUES (9, 'P', 'p@x.cl', ?, 'productor', 1, '2026')", (generate_password_hash("demo1234"),))
+        con.commit()
         con.close()
-        inicializar(ruta)
+        app = create_app(config(datos))   # al iniciar, la web migra la base
+        cliente = app.test_client()
+        cliente.get("/ingresar")
+        with cliente.session_transaction() as sesion:
+            token = sesion["csrf"]
+        r = cliente.post("/ingresar", data={"email": "p@x.cl", "clave": "demo1234", "csrf": token})
+        self.assertEqual(r.status_code, 401)   # el productor legado no entra, aunque su clave sea correcta
         con = conectar(ruta)
         columnas = {f["name"] for f in con.execute("PRAGMA table_info(analisis)")}
         self.assertTrue({"sha256_entrada", "modelo_version", "conf_usada", "iou_usado", "detecciones_json",
@@ -554,8 +564,73 @@ class PruebaWeb(unittest.TestCase):
         self.assertEqual(con.execute("SELECT total FROM v_muestras").fetchone()["total"], 7)
         roles = dict(con.execute("SELECT id, rol FROM usuarios").fetchall())   # mismos ids: las referencias siguen
         self.assertEqual(roles, {7: "admin", 8: "trabajador", 9: "productor"})
+        con.execute("DELETE FROM usuarios WHERE id = 9")
+        con.commit()
+        con.close()
+        inicializar(ruta)   # sin usuarios legados, la restricción se cierra a los 2 roles
+        con = conectar(ruta)
+        with self.assertRaises(sqlite3.IntegrityError):
+            con.execute("INSERT INTO usuarios (nombre, email, clave_hash, rol, empresa_id, creado_en) "
+                        "VALUES ('X', 'x@x.cl', 'h', 'productor', 1, '2026')")
         con.close()
         inicializar(ruta)   # idempotente: la segunda vez no cambia nada
+
+    def test_base_demo_vieja_queda_igual_a_la_demo_nueva(self):
+        """La base del servidor tenía jefe@/operador@ y cuentas de productor y exportadora: al arrancar,
+        las cuentas deben quedar como dice el log (admin@ y trabajador@) sin perder lotes."""
+        from src.web.demo import CUENTAS_DEMO, sincronizar
+        datos = self.raiz / "demo_vieja"
+        (datos / "analisis" / "rapido").mkdir(parents=True)
+        ruta = datos / "applevision.db"
+        con = sqlite3.connect(ruta)
+        con.executescript("""
+            CREATE TABLE empresas (id INTEGER PRIMARY KEY AUTOINCREMENT, nombre TEXT NOT NULL, tipo TEXT NOT NULL,
+                rut TEXT, region TEXT, plan TEXT NOT NULL, lineas INTEGER NOT NULL DEFAULT 1,
+                activa INTEGER NOT NULL DEFAULT 1, creada_en TEXT NOT NULL);
+            CREATE TABLE usuarios (id INTEGER PRIMARY KEY AUTOINCREMENT, nombre TEXT NOT NULL,
+                email TEXT NOT NULL UNIQUE COLLATE NOCASE, clave_hash TEXT NOT NULL,
+                rol TEXT NOT NULL CHECK (rol IN ('admin','jefe_planta','operador','productor','exportador')),
+                empresa_id INTEGER NOT NULL REFERENCES empresas(id), activo INTEGER NOT NULL DEFAULT 1,
+                creado_en TEXT NOT NULL, ultimo_acceso TEXT);
+            INSERT INTO empresas (id, nombre, tipo, plan, creada_en) VALUES
+                (1, 'AppleVision Chile', 'plataforma', 'interno', '2026'), (2, 'Packing Los Robles', 'packing', 'packing', '2026'),
+                (3, 'Packing Valle Verde', 'packing', 'packing', '2026'), (4, 'Agrícola El Manzano', 'productor', 'productor_pro', '2026'),
+                (5, 'Exportadora Andes Fruit', 'exportadora', 'exportadora', '2026'),
+                (6, 'Agrícola Santa Rosa', 'productor', 'productor_basico', '2026');
+            INSERT INTO usuarios (id, nombre, email, clave_hash, rol, empresa_id, creado_en) VALUES
+                (1, 'A', 'admin@applevision.demo', 'h', 'admin', 1, '2026'), (2, 'J', 'jefe@losrobles.demo', 'h', 'jefe_planta', 2, '2026'),
+                (3, 'O', 'operador@losrobles.demo', 'h', 'operador', 2, '2026'), (4, 'P', 'productor@elmanzano.demo', 'h', 'productor', 4, '2026'),
+                (5, 'E', 'comercial@andesfruit.demo', 'h', 'exportador', 5, '2026'),
+                (6, 'R', 'productor@santarosa.demo', 'h', 'productor', 6, '2026');
+        """)
+        con.close()
+        inicializar(ruta)
+        con = conectar(ruta)
+        con.execute("""INSERT INTO lotes (codigo, packing_id, productor_id, variedad, creado_por, revisado_por, estado,
+                       creado_en) VALUES ('L-1', 2, 4, 'Gala', 3, 2, 'aprobado', '2026')""")
+        con.execute("""INSERT INTO analisis (lote_id, empresa_id, usuario_id, tipo, nombre_archivo, archivo_entrada,
+                       sensibilidad, creado_en) VALUES (NULL, 4, 4, 'foto', 'f.jpg', 'analisis/rapido/entrada.jpg', 65, '2026')""")
+        con.execute("INSERT INTO solicitudes (empresa_id, usuario_id, plan_solicitado, creada_en) VALUES (6, 6, 'productor_pro', '2026')")
+        con.commit()
+        con.close()
+
+        cambios = sincronizar(ruta, datos, avisar=lambda *_: None)
+        self.assertTrue(cambios)
+        self.assertEqual(sincronizar(ruta, datos, avisar=lambda *_: None), [])   # idempotente
+        con = conectar(ruta)
+        usuarios = {r["email"]: (r["rol"], r["id"]) for r in con.execute("SELECT * FROM usuarios")}
+        self.assertEqual(set(usuarios), {c["email"] for c in CUENTAS_DEMO.values()} | {"trabajador@valleverde.demo"})
+        self.assertEqual(usuarios["admin@losrobles.demo"], ("admin", 2))        # el ex jefe: mismo id, mismo historial
+        self.assertEqual(usuarios["trabajador@losrobles.demo"], ("trabajador", 3))
+        lote = con.execute("SELECT creado_por, revisado_por FROM lotes WHERE codigo = 'L-1'").fetchone()
+        self.assertEqual((lote["creado_por"], lote["revisado_por"]), (3, 2))     # el lote se conserva
+        self.assertEqual(con.execute("SELECT COUNT(*) FROM analisis").fetchone()[0], 0)   # análisis rápido del productor
+        self.assertEqual(con.execute("SELECT COUNT(*) FROM solicitudes").fetchone()[0], 0)
+        self.assertFalse((datos / "analisis" / "rapido").exists())              # y su carpeta de archivos
+        with self.assertRaises(sqlite3.IntegrityError):                         # la base ya no acepta productores
+            con.execute("INSERT INTO usuarios (nombre, email, clave_hash, rol, empresa_id, creado_en) "
+                        "VALUES ('X', 'x@x.cl', 'h', 'productor', 1, '2026')")
+        con.close()
 
 
 if __name__ == "__main__":
