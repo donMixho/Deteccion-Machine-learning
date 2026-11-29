@@ -18,7 +18,9 @@ Con el entorno ya instalado (ver [Instalación](#instalación)):
 | Contar las manzanas de una foto | `python -m src.vision.detector --modelo models/best.pt --foto ruta/foto.jpg` |
 | Medir el conteo del modelo | `python -m src.vision.validar_fotos --split test` |
 | Ver la mejora del modelo nuevo | `python -m src.vision.comparar_modelos` (imágenes lado a lado en `reports/`) |
-| Correr las pruebas | `python -m unittest discover -s tests -v` |
+| Acelerar el modelo en CPU (ONNX, 2,45x) | `python scripts/exportar_modelo.py --formato onnx --comparar` (después de instalar o cambiar `models/best.pt`) |
+| Revisar las etiquetas del dataset | `python scripts/auditar_etiquetas.py --hoja reports/auditoria` (propone correcciones para revisar a mano) |
+| Correr las pruebas | `python -m pytest tests -q` (96 pruebas) |
 
 Los comandos `python -m …` suponen el entorno activado (`.venv\Scripts\activate`). Sin activarlo, usa `.venv\Scripts\python.exe` en lugar de `python`.
 
@@ -79,10 +81,10 @@ Con pocas manzanas separadas, el conteo no cambia. En video se aplican las dos p
 
 El 70 % de "duplicadas" se eligió con valid usando `scripts/calibrar_conteo.py`; entre 60 % y 90 % el resultado casi no cambia. La confianza mínima se vuelve a calibrar con el mismo script cuando termina el reentrenamiento.
 
-### Cómo vamos a saber si mejoró
-- **Test** (36 fotos etiquetadas + 8 sin manzanas): se usa una sola vez, al final, para comparar con el modelo actual (mAP50 0,651 en esas 36 fotos).
-- **Las 8 fotos sin manzanas apartadas:** el modelo nuevo debería ver muy pocas o ninguna "manzana" en ellas.
-- **Las 58 fotos reales de Pexels:** nunca se usaron para entrenar. Si el modelo mejora en valid pero no aquí, es sobreajuste.
+### Cómo se evaluó
+- **Test** (36 fotos etiquetadas + 8 sin manzanas): se usó una sola vez, al final, para decidir si instalar el modelo nuevo.
+- **Las 8 fotos sin manzanas apartadas:** pantuflas, zapatillas, tomates, naranjas y pimentones que el modelo nunca vio. Un buen modelo no debería ver ninguna "manzana" en ellas.
+- **Las 58 fotos reales de Pexels:** nunca se usaron para entrenar. Si un modelo mejora en valid pero no aquí, está sobreajustado. Así se detectó el problema de v2.
 - **Las curvas de entrenamiento:** si el error de train sigue bajando y el de valid empieza a subir, es sobreajuste. El entrenamiento se detiene solo si valid deja de mejorar por 15 épocas.
 
 **Resultados del modelo reentrenado (v2, `runs/detect/apple_2clases_v2`):**
@@ -244,6 +246,7 @@ Se usan dos datasets públicos de Roboflow Universe, en formato **YOLOv8** (una 
 - Se unificaron las clases: `apple_a` y `damaged_apple` pasan a `apple`.
 - El dataset 2 original, con sus 2 clases, se conserva en `data/01_raw/apple_sorting_original/`.
 - Para el modelo de 2 clases, `scripts/preparar_dataset_2clases.py` recupera `damaged_apple` desde ese original, sin tocar `images/`. Las cajas son idénticas; solo cambia la clase.
+- **Ajuste de noviembre 2026:** el mismo preparador aplica las correcciones de etiquetas (`data/01_raw/correcciones_etiquetas/`), suma fotos sin manzanas (`data/01_raw/negativos/`, hasta un 10 %) y saca de train las fotos casi iguales a valid/test. Ver [Ajuste del modelo](#ajuste-del-modelo-qué-encontramos-y-qué-cambiamos).
 
 Resultado en `images/`: 758 imágenes etiquetadas (train 532 / valid 190 / test 36) y 2.978 manzanas: 2.270 sanas y 708 dañadas (train 2.065 / valid 745 / test 168).
 
@@ -256,11 +259,14 @@ images/                       dataset actual (YOLO, 1 clase; el de 2 clases se a
 data/
   01_raw/                     datasets originales
     apple_sorting_original/   dataset 2 con sus 2 clases
+    correcciones_etiquetas/   etiquetas agregadas, fotos excluidas y rechazos de la revisión a mano (CSV)
+    negativos/                fotos SIN manzanas (COCO128 y Pexels) con FUENTES.csv
   02_processed/               salida del pipeline (metricas.csv) y dataset_2clases/ (generado; no va a git)
   03_features/                features para ML
 src/
   app.py                      app de escritorio (elegir cámara, video o foto)
-  vision/                     detector, panel en vivo, calibrador, clasificador, validadores, comparar_modelos
+  vision/                     detector, panel en vivo, calibrador, clasificador, validadores, comparar_modelos,
+                              modelos (carga única y ONNX/OpenVINO), calidad (foto borrosa u oscura)
   ml/                         features, train, evaluate, optimize
   utils/                      config, s3_helper (respaldo en S3 con fallback local)
   web/                        plataforma web con roles (Flask + SQLite)
@@ -268,12 +274,14 @@ src/
 tests/                        pruebas (unittest)
 docs/img/                     imágenes del README (comparación de modelos)
 notebooks/                    01_eda, 02_models, 03_optimization
-scripts/                      descargar, comprimir y preparar el dataset; entrenar el modelo de 2 clases
-models/                       pesos entrenados: best.pt (2 clases) y best_1clase.pt (anterior); no van a git
+scripts/                      descargar, comprimir y preparar el dataset; auditar etiquetas; entrenar;
+                              calibrar el conteo y la calidad de foto; exportar a ONNX/OpenVINO
+models/                       pesos entrenados: best.pt (2 clases), best_1clase.pt (anterior) y sus
+                              exportados best.onnx / best_openvino_model/; no van a git
 config/bytetrack_apple.yaml   ajustes del tracker
 reports/                      informes, gráficos y videos de prueba (no va a git)
 web_data/                     base de datos y archivos de la web (se crea al iniciarla; no va a git)
-config.yaml                   calibre, HSV, px_por_mm, fuente de video
+config.yaml                   calibre, HSV, px_por_mm, fuente de video, motor de inferencia (formato_inferencia)
 iniciar.bat                   abre la app de escritorio con doble clic
 iniciar_web.bat               abre la plataforma web con doble clic
 MODELO_NEGOCIO.md             modelo de negocio que implementa la plataforma web
@@ -402,6 +410,8 @@ Ajustar `config.yaml` (calibre, HSV, `px_por_mm`, fuente de video, `max_pct_defe
 
 Con el modelo de 2 clases conviene `auto`: la regla confunde sombras con pudrición y baja la precisión de 0,82 a 0,54 (ver [Resultados](#resultados)).
 
+`formato_inferencia` elige el motor: `onnx` (el configurado, 2,45x más rápido), `openvino` o `pt`. Hay que exportar antes: ver [Velocidad](#velocidad-modelo-cargado-una-vez-y-onnx).
+
 ## Plataforma web con roles
 Implementa el [modelo de negocio](MODELO_NEGOCIO.md). El packing recibe lotes y los analiza con el mismo detector de la app de escritorio. El jefe de planta los valida y emite un certificado. El productor y la exportadora ven el resultado.
 
@@ -432,14 +442,17 @@ Cada usuario ve solo los datos de su empresa: un productor no ve los lotes de ot
 ### Flujo de un lote
 ```
 Operador recibe el lote  ->  YOLO lo analiza          ->  Jefe de planta valida   ->  Certificado AV-2026-XXXXXX
-y sube foto o video          en segundo plano             y aprueba (conteo           lo ven el productor y la exportadora;
-                             (cuenta y clasifica)         manual opcional)            cualquiera lo verifica en /verificar
+y sube una bandeja           en segundo plano             y aprueba (conteo           lo ven el productor y la exportadora;
+(cara A y B), foto o video   (cuenta y clasifica)         manual opcional; firma)     cualquiera lo verifica en /verificar
 ```
 Si el jefe de planta rechaza el lote (con un motivo obligatorio), el operador sube un nuevo análisis y el lote vuelve a revisión.
 
 ### Qué incluye
 - Recepción de lotes con productor, exportadora, variedad, bins y línea.
 - Análisis de foto o video en segundo plano, con barra de avance. El video anotado se ve en el navegador (WebM).
+- **Muestra por bandeja** con cara A y cara B: la bandeja cuenta una vez, con el daño de la peor cara.
+- **Chequeo de calidad:** una foto borrosa, movida u oscura se rechaza con un mensaje que pide repetirla.
+- **Respaldo de auditoría** en cada análisis: huella SHA-256 del original, versión del modelo, umbrales y JSON con todas las detecciones (descargable). CSV por lote con esos datos.
 - Evidencia por lote: foto o video anotado, conteo por categoría y porcentajes de Buena / Con detalle / No pasa.
 - Validación: el jefe de planta ingresa un conteo manual y la plataforma registra el error del modelo, que es la verdad de terreno que le falta al proyecto.
 - Certificado con código único, verificable sin cuenta e imprimible.
@@ -456,10 +469,11 @@ La primera vez se crean 8 empresas, una cuenta por rol, 9 lotes en todos los est
 | `src/web/negocio.py` | Reglas del negocio: roles, planes, precios, cuotas y códigos de lote y certificado |
 | `src/web/app.py` | Crea la app Flask: configuración, menú por rol, protección CSRF y formatos chilenos |
 | `src/web/auth.py` | Ingreso, salida, accesos de demostración y control de acceso por rol |
-| `src/web/db.py` | Esquema SQLite: empresas, usuarios, lotes, análisis, solicitudes y pagos |
+| `src/web/db.py` | Esquema SQLite: empresas, usuarios, lotes, análisis, solicitudes y pagos. Vistas `v_muestras` (una fila por muestra: análisis suelto o bandeja con regla de peor cara) y `v_lotes`. Migra solas las bases antiguas |
 | `src/web/webpay.py` | Cliente de Webpay Plus (API REST de Transbank, sin SDK) |
 | `src/web/rutas_pagos.py` | Inicio del pago, retorno del banco, activación y vencimiento del plan |
-| `src/web/analisis.py` | Cola en segundo plano que llama a `src.vision.detector` (un análisis a la vez) y respalda el resultado en S3 |
+| `src/web/analisis.py` | Cola en segundo plano que llama a `src.vision.detector` (un análisis a la vez), guarda el respaldo de auditoría y respalda el resultado en S3 |
+| `src/vision/modelos.py`, `calidad.py` | Modelo cargado una sola vez (y en ONNX/OpenVINO si está configurado) y chequeo de foto borrosa u oscura al subir |
 | `src/web/rutas_*.py` | Páginas de cada rol, lotes compartidos y páginas públicas |
 | `src/web/graficos.py`, `iconos.py` | Gráficos e íconos en HTML y SVG |
 | `src/web/demo.py` | Datos de demostración y video de prueba |
@@ -600,16 +614,17 @@ Las detecciones de más corresponden en su mayoría a **manzanas visibles que no
 - `images/test` mezcla 58 fotos sin etiqueta: no usar `yolo val split=test` hasta moverlas (ver [Datos](#datos)).
 - `valid` también se usa para elegir la mejor época del entrenamiento, así que sus métricas son algo optimistas. `test` tiene solo 10 manzanas dañadas: muy pocas para medir el daño.
 - Las manzanas dañadas vienen del dataset 2 (montones en cajas), no de la cinta.
+- **El modelo confunde fruta roja o naranja con manzanas:** en las fotos sin manzanas de test, "ve" manzanas en tomates, naranjas y pimentones. Los dos reentrenamientos con fotos sin manzanas (v2 y v3) no lo resolvieron sin perder manzanas reales (ver [Ajuste del modelo](#ajuste-del-modelo-qué-encontramos-y-qué-cambiamos)). En la recepción con soporte fijo, la bandeja solo tiene manzanas, así que en la práctica el riesgo baja.
 
-**Próximos pasos:** terminar el reentrenamiento con las etiquetas corregidas y los negativos (en curso), mover las fotos sin etiqueta fuera de `images/test`, sumar video propio de la cinta (con manzanas dañadas etiquetadas), armar un test con más manzanas dañadas, calibrar `px_por_mm` y validar el conteo contra un conteo manual (en un piloto, la plataforma web ya registra ese error en cada lote validado).
+**Próximos pasos:** juntar 50 a 100 fotos propias de la recepción (bandejas con todas las manzanas etiquetadas, también las cortadas) y fotos sin manzanas del mismo lugar, y reentrenar con ellas; mover las fotos sin etiqueta fuera de `images/test`, sumar video propio de la cinta (con manzanas dañadas etiquetadas), armar un test con más manzanas dañadas, calibrar `px_por_mm` y validar el conteo contra un conteo manual (en un piloto, la plataforma web ya registra ese error en cada lote validado).
 
 ## Metodología CRISP-DM
 1. **Comprensión del negocio:** automatizar el conteo y la clasificación de manzanas en plantas de embalaje. Primer paso: conteo. El modelo de negocio está en [MODELO_NEGOCIO.md](MODELO_NEGOCIO.md).
 2. **Comprensión de los datos:** ver [Datos](#datos). Referencia: MinneApple (Häni et al., 2020). *(Completar con hallazgos de `01_eda.ipynb`.)*
-3. **Preparación de datos:** unificación de clases y fusión de datasets (hecho). Pendiente: features y split final.
+3. **Preparación de datos:** unificación de clases y fusión de datasets; corrección de etiquetas, fotos sin manzanas y quitar duplicados entre particiones (hecho). Pendiente: datos propios de la recepción, features y split final.
 4. **Modelamiento:** YOLO de 2 clases para detectar manzanas y daño (hecho). Después, Random Forest y XGBoost (supervisado) y K-Means (no supervisado) para calificar.
 5. **Evaluación:** mAP, Precision y Recall por clase; error de conteo en fotos con `validar_fotos`; precisión, recall y F1 del daño con `validar_danio` (hecho). Pendiente: AUC, Silhouette y validación cruzada estratificada para calificación.
-6. **Despliegue:** app de escritorio y plataforma web con roles (hecho). Modelos en S3 y tracking con MLflow: pendiente.
+6. **Despliegue:** app de escritorio y plataforma web con roles, modelo cargado una vez y en ONNX, y respaldo de auditoría por análisis (hecho). Modelos en S3 y tracking con MLflow: pendiente.
 
 ## Alcance
 No clasifica variedad, no calcula peso real, no controla actuadores. El certificado de la plataforma web es un informe de conteo y calidad visual: no reemplaza la inspección ni la certificación oficial del SAG.
