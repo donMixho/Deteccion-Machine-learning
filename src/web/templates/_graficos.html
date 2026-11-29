@@ -8,12 +8,15 @@
 </div>
 {%- endmacro %}
 
+{# Columnas de una serie. Con g.ref (columnas_umbral): las barras sobre el umbral se destacan y el resto
+   queda en gris de contexto; una línea discontinua marca el umbral (discontinua = umbral, no grilla). #}
 {% macro columnas(g, titulo) -%}
 <div class="grafico" role="group" aria-label="{{ titulo }}">
   <div class="grafico-plot">
     {{ marcas_y(g.marcas) }}
+    {% if g.ref %}<div class="ref-y" style="bottom: {{ '%.2f'|format(g.ref.pct) }}%" aria-hidden="true" title="{{ g.ref.texto }}"></div>{% endif %}
     <div class="grafico-cols">
-      {% for b in g.barras %}<div class="col" tabindex="0" data-tip="{{ b.tip }}" aria-label="{{ b.tip }}"><div class="col-barra" style="height: {{ '%.2f'|format(b.pct) }}%"></div></div>{% endfor %}
+      {% for b in g.barras %}<div class="col" tabindex="0" data-tip="{{ b.tip }}" aria-label="{{ b.tip }}">{% if not b.vacia %}<div class="col-barra{% if g.ref %}{{ ' destacada' if b.destacada else ' contexto' }}{% endif %}" style="height: {{ '%.2f'|format(b.pct) }}%"></div>{% endif %}</div>{% endfor %}
     </div>
   </div>
   <div class="grafico-x" aria-hidden="true">{% for b in g.barras %}<span>{{ b.etiqueta if b.mostrar else '' }}</span>{% endfor %}</div>

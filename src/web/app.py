@@ -1,6 +1,11 @@
-"""Plataforma web de AppleVision Chile (Flask + SQLite).
+"""Plataforma web de AppleVision Chile (Flask + PostgreSQL o SQLite).
 
     python -m src.web                 # http://127.0.0.1:5000
+
+Dos roles: admin (panel, aprobación con firma, usuarios) y trabajador (recepción y muestras).
+Base de datos: DATABASE_URL (PostgreSQL / Supabase) o SQLite local de respaldo (ver src/web/db.py).
+Los portales de productor y exportadora y los pagos con Webpay están desactivados: su código
+(rutas_productor.py, rutas_exportador.py, rutas_pagos.py) queda en el repositorio pero no se registra.
 """
 import os
 import secrets
@@ -13,24 +18,19 @@ from werkzeug.exceptions import HTTPException
 from src.utils.config import RAIZ
 from src.web import db
 from src.web.analisis import ColaAnalisis, analizar_con_yolo
-from src.web.auth import usuario_actual
+from src.web.auth import url_inicio, usuario_actual
 from src.web.graficos import MESES, num, segmentos
 from src.web.iconos import icono
-from src.web.negocio import (CATEGORIAS, ESTADOS_ANALISIS, ESTADOS_LOTE, PLANES, ROLES, TIPOS_EMPRESA,
-                             porcentaje)
+from src.web.negocio import (CATEGORIAS, ESTADOS_ANALISIS, ESTADOS_LOTE, PLANES, ROLES, ROLES_ACTIVOS,
+                             TIPOS_EMPRESA, porcentaje)
 
 # Menú lateral de cada rol: (endpoint, texto, ícono)
 NAVEGACION = {
-    "admin": [("admin.panel", "Panel del negocio", "panel"), ("admin.empresas", "Empresas y planes", "empresa"),
-              ("admin.usuarios", "Usuarios", "usuarios"), ("lotes.lista", "Todos los lotes", "lotes")],
-    "jefe_planta": [("planta.panel", "Panel de planta", "panel"), ("lotes.lista", "Lotes", "lotes"),
-                    ("lotes.nuevo", "Recibir lote", "nuevo"), ("planta.equipo", "Equipo", "usuarios")],
-    "operador": [("planta.turno", "Mi turno", "panel"), ("lotes.nuevo", "Recibir lote", "nuevo"),
-                 ("lotes.lista", "Lotes de la planta", "lotes")],
-    "productor": [("productor.panel", "Mis lotes", "panel"), ("productor.analisis", "Análisis rápido", "camara"),
-                  ("productor.plan", "Mi plan", "plan")],
-    "exportador": [("exportador.panel", "Panel", "panel"), ("lotes.lista", "Lotes certificados", "certificado"),
-                   ("publico.verificar", "Verificar certificado", "verificar")],
+    "admin": [("admin.panel", "Panel", "panel"), ("lotes.lista", "Lotes", "lotes"),
+              ("lotes.nuevo", "Recibir lote", "nuevo"), ("admin.usuarios", "Usuarios", "usuarios"),
+              ("admin.empresas", "Empresas", "empresa")],
+    "trabajador": [("planta.turno", "Mi turno", "panel"), ("lotes.nuevo", "Recibir lote", "nuevo"),
+                   ("lotes.lista", "Lotes de la planta", "lotes")],
 }
 
 MENSAJES_ERROR = {
@@ -83,9 +83,15 @@ def _csrf_token() -> str:
 def create_app(config: dict = None) -> Flask:
     app = Flask(__name__)
     datos = Path((config or {}).get("DATOS") or os.environ.get("APPLEVISION_DATOS") or RAIZ / "web_data")
+    # DATABASE_URL en `config` (pruebas) manda sobre el entorno; None fuerza SQLite
+    url = (config or {})["DATABASE_URL"] if "DATABASE_URL" in (config or {}) else db.url_desde_entorno()
+    base = db.resolver_destino(url, datos / "applevision.db")
     app.config.update(
         DATOS=datos,
-        DB_RUTA=datos / "applevision.db",
+        DB_RUTA=base["destino"],        # URL de PostgreSQL o ruta del archivo SQLite
+        DB_MOTOR=base["motor"],         # "postgresql" | "sqlite"
+        DB_RESPALDO=base["respaldo"],   # True: había DATABASE_URL pero no respondió
+        DB_ERROR=base["error"],
         MAX_CONTENT_LENGTH=500 * 1024 * 1024,
         DEMO=os.environ.get("APPLEVISION_DEMO", "1") != "0",
         COLA_SINCRONA=False,
@@ -107,10 +113,8 @@ def create_app(config: dict = None) -> Flask:
                                           analizador=app.config["ANALIZADOR"] or analizar_con_yolo,
                                           sincrona=app.config["COLA_SINCRONA"])
 
-    from src.web import (auth, rutas_admin, rutas_exportador, rutas_lotes, rutas_pagos, rutas_planta,
-                         rutas_productor, rutas_publicas)
-    for modulo in (auth, rutas_publicas, rutas_admin, rutas_planta, rutas_lotes, rutas_productor,
-                   rutas_exportador, rutas_pagos):
+    from src.web import auth, rutas_admin, rutas_lotes, rutas_planta, rutas_publicas
+    for modulo in (auth, rutas_publicas, rutas_admin, rutas_planta, rutas_lotes):
         app.register_blueprint(modulo.bp)
 
     app.add_template_filter(_fecha, "fecha")
@@ -121,28 +125,23 @@ def create_app(config: dict = None) -> Flask:
     app.add_template_global(icono, "icono")
     app.add_template_global(porcentaje, "porcentaje")
     app.add_template_global(segmentos, "segmentos")
+    app.add_template_global(url_inicio, "url_inicio")
 
     @app.context_processor
     def _contexto():
+        from src.web.demo import CUENTAS_DEMO
         usuario = usuario_actual()
         return {
             "usuario": usuario,
             "navegacion": NAVEGACION.get(usuario["rol"], []) if usuario else [],
             "endpoint": request.endpoint or "",
-            "ROLES": ROLES, "PLANES": PLANES, "TIPOS_EMPRESA": TIPOS_EMPRESA,
-            "ESTADOS_PAGO": rutas_pagos.ESTADOS_PAGO, "ESTADOS_LOTE": ESTADOS_LOTE, "ESTADOS_ANALISIS": ESTADOS_ANALISIS, "CATEGORIAS": CATEGORIAS,
-            "csrf_token": _csrf_token, "DEMO": app.config["DEMO"],
+            "ROLES": ROLES, "ROLES_ACTIVOS": ROLES_ACTIVOS, "PLANES": PLANES, "TIPOS_EMPRESA": TIPOS_EMPRESA,
+            "ESTADOS_LOTE": ESTADOS_LOTE, "ESTADOS_ANALISIS": ESTADOS_ANALISIS, "CATEGORIAS": CATEGORIAS,
+            "csrf_token": _csrf_token, "DEMO": app.config["DEMO"], "CUENTAS_DEMO": CUENTAS_DEMO,
         }
 
     @app.before_request
-    def _vencimientos():
-        if session.get("uid"):
-            rutas_pagos.vencer_planes()
-
-    @app.before_request
     def _verificar_csrf():
-        if request.endpoint == "pagos.retorno":   # Webpay vuelve desde otro sitio; se valida con Transbank
-            return
         if request.method in ("POST", "PUT", "PATCH", "DELETE"):
             esperado = session.get("csrf")
             enviado = request.form.get("csrf") or request.headers.get("X-CSRF-Token") or ""

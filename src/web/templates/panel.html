@@ -9,8 +9,7 @@
     <nav class="nav" aria-label="Menú principal">
       {% for ep, texto, ico in navegacion %}
       {% set activo = endpoint == ep
-           or (ep == 'lotes.lista' and endpoint == 'lotes.detalle')
-           or (ep == 'productor.analisis' and endpoint == 'lotes.ver_analisis') %}
+           or (ep == 'lotes.lista' and endpoint in ('lotes.detalle', 'lotes.ver_analisis')) %}
       <a href="{{ url_for(ep) }}"{% if activo %} class="activo" aria-current="page"{% endif %}>{{ icono(ico) }}{{ texto }}</a>
       {% endfor %}
     </nav>

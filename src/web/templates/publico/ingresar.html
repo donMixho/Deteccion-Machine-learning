@@ -30,11 +30,10 @@
       </form>
 
       {% if DEMO %}
-      {% set cuentas = [('admin', 'admin@applevision.demo'), ('jefe_planta', 'jefe@losrobles.demo'), ('operador', 'operador@losrobles.demo'), ('productor', 'productor@elmanzano.demo'), ('exportador', 'comercial@andesfruit.demo')] %}
       <div class="separador">o entra con una cuenta de demostración</div>
       <div class="accesos-demo">
-        {% for rol, correo in cuentas %}
-        <a class="acceso" href="{{ url_for('auth.demo', rol=rol) }}"><strong>{{ ROLES[rol].nombre }} <span>→</span></strong><span>{{ correo }}</span></a>
+        {% for rol, cuenta in CUENTAS_DEMO.items() %}
+        <a class="acceso" href="{{ url_for('auth.demo', rol=rol) }}"><strong>{{ ROLES[rol].nombre }} <span>→</span></strong><span>{{ cuenta.email }}</span></a>
         {% endfor %}
       </div>
       <p class="nota">Contraseña de las cuentas demo: <code>demo1234</code></p>

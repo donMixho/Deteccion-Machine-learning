@@ -4,8 +4,7 @@
 {% import "lotes/_macros_lotes.html" as ml with context %}
 {% block titulo %}Lote {{ lote.codigo }} · AppleVision Chile{% endblock %}
 {% block contenido %}
-{% set volver = url_for('productor.panel') if usuario.rol == 'productor' else url_for('lotes.lista') %}
-<a class="miga no-imprimir" href="{{ volver }}">← {{ 'Mis lotes' if usuario.rol == 'productor' else 'Lotes' }}</a>
+<a class="miga no-imprimir" href="{{ url_for('lotes.lista') }}">← Lotes</a>
 <div class="titulo-pagina">
   <div>
     <h1>Lote {{ lote.codigo }} &nbsp;{{ m.estado_lote(lote.estado) }}</h1>
@@ -18,7 +17,7 @@
 </div>
 
 {% if lote.estado == 'rechazado' %}
-<div class="aviso aviso-error" style="margin-bottom: 16px;">{{ icono('x') }}<span><strong>Rechazado por el jefe de planta:</strong> {{ lote.observacion }}
+<div class="aviso aviso-error" style="margin-bottom: 16px;">{{ icono('x') }}<span><strong>Rechazado por el administrador:</strong> {{ lote.observacion }}
   {% if editable %} Sube un nuevo análisis abajo para volver a revisión.{% endif %}</span></div>
 {% endif %}
 
@@ -127,7 +126,7 @@
     </div>
   </form>
 </section>
-{% elif usuario.rol == 'jefe_planta' and lote.estado in ('por_aprobar', 'en_analisis') and pendientes %}
+{% elif usuario.rol == 'admin' and lote.estado in ('por_aprobar', 'en_analisis') and pendientes %}
 <div class="aviso aviso-info" style="margin-bottom: 16px;">{{ icono('reloj') }}<span>Podrás aprobar el lote cuando terminen los análisis en curso.</span></div>
 {% endif %}
 

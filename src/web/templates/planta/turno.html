@@ -5,14 +5,14 @@
 {% block titulo %}Mi turno · AppleVision Chile{% endblock %}
 {% block contenido %}
 <div class="titulo-pagina">
-  <div><h1>Hola, {{ usuario.nombre.split(' ')[0] }}</h1><p>Recibe los lotes y sube la foto o el video de la línea. El modelo cuenta y clasifica por ti.</p></div>
+  <div><h1>Hola, {{ usuario.nombre.split(' ')[0] }}</h1><p>Recibe los lotes y sube las muestras: bandeja (cara A y cara B), foto o video. El modelo cuenta y clasifica.</p></div>
 </div>
 
 <div class="rejilla rejilla-2-1">
   <section class="tarjeta" style="display: flex; flex-direction: column; justify-content: center; gap: 14px;">
     <div>
       <h2>¿Llegó fruta?</h2>
-      <p class="suave" style="margin-top: 4px;">Registra el lote y analiza el video de la cinta o una foto. Toma menos de un minuto.</p>
+      <p class="suave" style="margin-top: 4px;">Registra el lote y sube la bandeja por sus dos caras. Toma menos de un minuto.</p>
     </div>
     <div><a class="boton boton-primario boton-grande" href="{{ url_for('lotes.nuevo') }}">{{ icono('nuevo') }}Recibir un lote</a></div>
   </section>

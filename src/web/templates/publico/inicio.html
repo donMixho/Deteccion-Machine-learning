@@ -41,14 +41,14 @@
       <div class="tarjeta lado">
         {{ icono('manzana') }}
         <h3>Productor</h3>
-        <p>Resultado de cada lote entregado, con evidencia.</p>
-        <div class="paga">Gratis · Pro {{ PLANES.productor_pro.precio|clp }} / mes</div>
+        <p>Recibe el resultado de cada lote con un certificado verificable.</p>
+        <div class="paga">Sin costo · verifica con el código</div>
       </div>
       <div class="tarjeta lado">
         {{ icono('certificado') }}
         <h3>Exportadora</h3>
-        <p>Calidad certificada de sus proveedores antes de embarcar.</p>
-        <div class="paga">Paga {{ PLANES.exportadora.precio|clp }} / mes</div>
+        <p>Comprueba la calidad certificada de sus proveedores antes de embarcar.</p>
+        <div class="paga">Sin costo · verifica con el código</div>
       </div>
     </div>
   </div>
@@ -61,10 +61,10 @@
       <h2>Del bin al certificado</h2>
     </div>
     <div class="pasos">
-      <div class="paso"><h3>Recepción</h3><p>Se registra el lote y se sube la foto o el video de la cinta.</p><span class="badge badge-neutro rol">Operador</span></div>
+      <div class="paso"><h3>Recepción</h3><p>Se registra el lote y se fotografía la bandeja por sus dos caras.</p><span class="badge badge-neutro rol">Trabajador</span></div>
       <div class="paso"><h3>Análisis con IA</h3><p>El modelo detecta, sigue y clasifica cada manzana.</p><span class="badge badge-neutro rol">YOLO</span></div>
-      <div class="paso"><h3>Validación</h3><p>El lote se compara con un conteo manual y se emite un certificado único.</p><span class="badge badge-neutro rol">Jefe de planta</span></div>
-      <div class="paso"><h3>Transparencia</h3><p>Productor y exportadora ven el resultado. El código es verificable.</p><span class="badge badge-neutro rol">Productor · Exportadora</span></div>
+      <div class="paso"><h3>Validación</h3><p>El administrador revisa, firma y emite un certificado único.</p><span class="badge badge-neutro rol">Administrador</span></div>
+      <div class="paso"><h3>Transparencia</h3><p>Productor y exportadora comprueban el certificado con su código, sin cuenta.</p><span class="badge badge-neutro rol">Verificación pública</span></div>
     </div>
   </div>
 </section>
@@ -73,13 +73,14 @@
   <div class="contenedor">
     <div class="seccion-cab">
       <div class="sobretitulo">Roles</div>
-      <h2>Un rol para cada actor</h2>
+      <h2>Dos roles en la planta</h2>
     </div>
-    {% set iconos_rol = {'admin': 'panel', 'jefe_planta': 'verificar', 'operador': 'camara', 'productor': 'manzana', 'exportador': 'certificado'} %}
+    {% set iconos_rol = {'admin': 'panel', 'trabajador': 'camara'} %}
     <div class="roles-grid">
       {% for clave, rol in roles.items() %}
       <div class="tarjeta rol-tarjeta">
         <h3>{{ icono(iconos_rol[clave]) }}{{ rol.nombre }}</h3>
+        <p class="pequeno suave">{{ rol.descripcion }}</p>
         {% if DEMO %}<a href="{{ url_for('auth.demo', rol=clave) }}">Probar demo →</a>{% endif %}
       </div>
       {% endfor %}

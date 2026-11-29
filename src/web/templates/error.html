@@ -7,7 +7,7 @@
     <h1 style="margin: 8px 0 12px;">{{ {403: 'Sin acceso', 404: 'No encontrado', 413: 'Archivo muy grande'}.get(codigo, 'Algo salió mal') }}</h1>
     <p class="suave">{{ mensaje }}</p>
     {% if usuario %}
-    <a class="boton boton-primario" href="{{ url_for({'admin': 'admin.panel', 'jefe_planta': 'planta.panel', 'operador': 'planta.turno', 'productor': 'productor.panel', 'exportador': 'exportador.panel'}[usuario.rol]) }}">Volver a mi panel</a>
+    <a class="boton boton-primario" href="{{ url_inicio(usuario) }}">Volver a mi panel</a>
     {% else %}
     <a class="boton boton-primario" href="{{ url_for('publico.inicio') }}">Ir al inicio</a>
     {% endif %}

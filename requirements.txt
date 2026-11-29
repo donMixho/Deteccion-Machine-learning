@@ -23,3 +23,5 @@ onnx
 onnxruntime
 onnxslim
 openvino
+# Base de datos PostgreSQL / Supabase (DATABASE_URL). Sin ella se usa SQLite.
+psycopg[binary]

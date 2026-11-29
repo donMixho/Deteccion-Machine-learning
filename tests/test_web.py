@@ -11,7 +11,6 @@ import shutil
 import sqlite3
 import tempfile
 import unittest
-from datetime import datetime
 from pathlib import Path
 
 import cv2
@@ -20,7 +19,8 @@ import numpy as np
 from src.web import demo
 from src.web.app import create_app
 from src.web.db import conectar, inicializar
-from src.web.negocio import SENSIBILIDADES, ingreso_mensual, inicio_mes, nuevo_certificado
+from src.web.negocio import SENSIBILIDADES, ingreso_mensual, nuevo_certificado
+from werkzeug.security import generate_password_hash
 
 
 def analizador_falso(tipo, entrada, carpeta, sensibilidad, linea, etiqueta, al_progreso):
@@ -49,30 +49,10 @@ def foto_nitida() -> bytes:
                             cv2.COLOR_GRAY2BGR))
 
 
-class WebpayFalso:
-    """Reemplaza a Transbank: guarda lo que se le pide y responde lo que cada prueba configure."""
-    es_prueba = True
-
-    def __init__(self):
-        self.creadas, self.confirmadas = [], []
-        self.respuesta = {}          # campos que reemplazan a la respuesta de un pago autorizado
-
-    def crear(self, buy_order, session_id, monto, url_retorno):
-        self.creadas.append({"buy_order": buy_order, "monto": monto, "url_retorno": url_retorno})
-        return {"token": f"tok{len(self.creadas)}", "url": "https://webpay.test/pagar"}
-
-    def confirmar(self, token):
-        self.confirmadas.append(token)
-        orden = self.creadas[int(token[3:]) - 1]
-        base = {"status": "AUTHORIZED", "response_code": 0, "amount": orden["monto"], "buy_order": orden["buy_order"],
-                "authorization_code": "1213", "card_detail": {"card_number": "6623"}, "payment_type_code": "VN",
-                "installments_number": 0}
-        return {**base, **self.respuesta}
-
-
 def config(datos):
+    # DATABASE_URL None: las pruebas usan SQLite aunque el equipo tenga DATABASE_URL definida
     return {"DATOS": datos, "TESTING": True, "COLA_SINCRONA": True, "ANALIZADOR": analizador_falso, "DEMO": True,
-            "WEBPAY": WebpayFalso()}
+            "DATABASE_URL": None}
 
 
 class PruebaWeb(unittest.TestCase):
@@ -126,36 +106,45 @@ class PruebaWeb(unittest.TestCase):
         return self.uno(f"SELECT * FROM v_lotes WHERE {condicion} ORDER BY id LIMIT 1", params)
 
     # ------------------------------------------------------------ público e ingreso
-    def test_portada_muestra_modelo_de_negocio_sin_lista_de_planes(self):
+    def test_portada_muestra_los_dos_roles_sin_lista_de_planes(self):
         r = self.c.get("/")
         self.assertEqual(r.status_code, 200)
         html = r.get_data(as_text=True)
-        for texto in ("Un servicio, tres clientes", "Jefe de planta", "0,914"):
+        for texto in ("Un servicio, tres clientes", "Administrador", "Trabajador", "0,914"):
             self.assertIn(texto, html)
-        self.assertNotIn("Planes", html)           # la portada no publica una lista de precios
+        for texto in ("Planes", "Jefe de planta", "Operador"):
+            self.assertNotIn(texto, html)
 
     def test_ingreso_con_clave_incorrecta_y_correcta(self):
-        r = self.entrar_con("jefe@losrobles.demo", "mala-clave")
+        r = self.entrar_con("admin@losrobles.demo", "mala-clave")
         self.assertEqual(r.status_code, 401)
-        r = self.entrar_con("jefe@losrobles.demo")
+        r = self.entrar_con("ADMIN@losrobles.demo")             # el correo no distingue mayúsculas
         self.assertEqual(r.status_code, 302)
-        self.assertTrue(r.headers["Location"].endswith("/planta/"))
+        self.assertTrue(r.headers["Location"].endswith("/admin/"))
 
     def test_no_redirige_a_sitios_externos(self):
         self.c.get("/ingresar")
-        r = self.c.post("/ingresar?next=//sitio-malo.com", data={"email": "jefe@losrobles.demo", "clave": "demo1234",
+        r = self.c.post("/ingresar?next=//sitio-malo.com", data={"email": "admin@losrobles.demo", "clave": "demo1234",
                                                                   "csrf": self.token()})
         self.assertNotIn("sitio-malo", r.headers["Location"])
 
     def test_cada_rol_llega_a_su_panel(self):
-        esperado = {"admin": "/admin/", "jefe_planta": "/planta/", "operador": "/planta/turno",
-                    "productor": "/productor/", "exportador": "/exportador/"}
+        esperado = {"admin": "/admin/", "trabajador": "/planta/turno"}
         for rol, ruta in esperado.items():
             with self.subTest(rol=rol):
                 r = self.entrar(rol)
                 self.assertTrue(r.headers["Location"].endswith(ruta))
                 self.assertEqual(self.c.get(ruta).status_code, 200)
-                self.assertEqual(self.c.get("/lotes" if rol != "productor" else "/productor/analisis").status_code, 200)
+                self.assertEqual(self.c.get("/lotes").status_code, 200)
+                self.assertEqual(self.c.get("/lotes/nuevo").status_code, 200)
+
+    def test_demo_y_ingreso_solo_ofrecen_dos_roles(self):
+        html = self.c.get("/ingresar").get_data(as_text=True)
+        self.assertIn("admin@losrobles.demo", html)
+        self.assertIn("trabajador@losrobles.demo", html)
+        for rol in ("productor", "exportador", "jefe_planta", "operador"):
+            with self.subTest(rol=rol):
+                self.assertEqual(self.c.get(f"/demo/{rol}").status_code, 404)
 
     # ------------------------------------------------------------ permisos
     def test_sin_sesion_pide_ingresar(self):
@@ -163,59 +152,61 @@ class PruebaWeb(unittest.TestCase):
         self.assertEqual(r.status_code, 302)
         self.assertIn("/ingresar", r.headers["Location"])
 
-    def test_cada_rol_solo_entra_a_lo_suyo(self):
-        prohibido = {"operador": ["/admin/", "/planta/", "/planta/equipo", "/productor/"],
-                     "productor": ["/admin/", "/planta/", "/lotes/nuevo", "/exportador/"],
-                     "exportador": ["/admin/usuarios", "/lotes/nuevo", "/productor/plan"],
-                     "jefe_planta": ["/admin/empresas", "/productor/", "/exportador/"]}
-        for rol, rutas in prohibido.items():
-            self.entrar(rol)
-            for ruta in rutas:
-                with self.subTest(rol=rol, ruta=ruta):
-                    self.assertEqual(self.c.get(ruta).status_code, 403)
+    def test_trabajador_no_entra_a_lo_del_admin(self):
+        self.entrar("trabajador")
+        for ruta in ("/admin/", "/admin/usuarios", "/admin/empresas"):
+            with self.subTest(ruta=ruta):
+                self.assertEqual(self.c.get(ruta).status_code, 403)
 
-    def test_productor_no_ve_lotes_de_otro_productor(self):
-        ajeno = self.lote("productor_nombre = 'Agrícola Santa Rosa'")
-        propio = self.lote("productor_nombre = 'Agrícola El Manzano'")
-        self.entrar("productor")
-        self.assertEqual(self.c.get(f"/lotes/{ajeno['id']}").status_code, 404)
+    def test_productor_exportador_y_pagos_desactivados(self):
+        for ruta in ("/productor/", "/productor/plan", "/exportador/", "/pagos/iniciar"):
+            with self.subTest(ruta=ruta):
+                self.entrar("admin")
+                self.assertEqual(self.c.get(ruta).status_code, 404)
+        # Un usuario productor de una base anterior no puede ingresar, aunque su clave sea correcta
+        con = self.db()
+        empresa = con.execute("SELECT id FROM empresas WHERE tipo = 'productor'").fetchone()[0]
+        con.execute("""INSERT INTO usuarios (nombre, email, clave_hash, rol, empresa_id, creado_en)
+                       VALUES ('P', 'p@legado.cl', ?, 'productor', ?, '2026-01-01')""",
+                    (generate_password_hash("demo1234"), empresa))
+        con.commit()
+        con.close()
+        self.c.post("/salir", data={"csrf": self.token()})
+        self.assertEqual(self.entrar_con("p@legado.cl").status_code, 401)
+
+    def test_trabajador_solo_ve_lotes_de_su_planta(self):
+        propio = self.lote("packing_nombre = 'Packing Los Robles'")
+        self.entrar_con("trabajador@valleverde.demo")
+        self.assertEqual(self.c.get(f"/lotes/{propio['id']}").status_code, 404)    # otra planta
+        self.assertNotIn(propio["codigo"], self.c.get("/lotes").get_data(as_text=True))
+        self.entrar("trabajador")
         self.assertEqual(self.c.get(f"/lotes/{propio['id']}").status_code, 200)
-
-    def test_exportadora_solo_ve_lotes_aprobados_a_su_nombre(self):
-        aprobado = self.lote("estado = 'aprobado' AND exportadora_nombre = 'Exportadora Andes Fruit'")
-        pendiente = self.lote("estado = 'por_aprobar' AND exportadora_nombre = 'Exportadora Andes Fruit'")
-        de_otra = self.lote("exportadora_nombre = 'Exportadora Pacífico Sur'")
-        self.entrar("exportador")
-        self.assertEqual(self.c.get(f"/lotes/{aprobado['id']}").status_code, 200)
-        self.assertEqual(self.c.get(f"/lotes/{pendiente['id']}").status_code, 404)
-        self.assertEqual(self.c.get(f"/lotes/{de_otra['id']}").status_code, 404)
-        html = self.c.get("/exportador/").get_data(as_text=True)
-        self.assertIn(aprobado["certificado"], html)
-        self.assertNotIn(pendiente["codigo"], html)
+        self.entrar("admin")
+        self.assertEqual(self.c.get(f"/lotes/{propio['id']}").status_code, 200)    # el admin ve todo
 
     def test_archivos_protegidos_por_rol(self):
-        ajeno = self.lote("productor_nombre = 'Agrícola Santa Rosa' AND ultimo_analisis_id IS NOT NULL")
-        ruta = f"/archivos/{ajeno['ultimo_analisis_id']}/miniatura"
+        lote = self.lote("ultimo_analisis_id IS NOT NULL")
+        ruta = f"/archivos/{lote['ultimo_analisis_id']}/miniatura"
         self.assertEqual(self.c.get(ruta).status_code, 302)          # sin sesión
-        self.entrar("productor")
-        self.assertEqual(self.c.get(ruta).status_code, 404)          # otro productor
-        self.entrar("jefe_planta")
+        self.entrar_con("trabajador@valleverde.demo")
+        self.assertEqual(self.c.get(ruta).status_code, 404)          # trabajador de otra planta
+        self.entrar("trabajador")
         r = self.c.get(ruta)
         self.assertEqual(r.status_code, 200)                         # su planta
         r.close()
 
     def test_post_sin_token_csrf_es_rechazado(self):
         lote = self.lote("estado = 'por_aprobar'")
-        self.entrar("jefe_planta")
+        self.entrar("admin")
         r = self.c.post(f"/lotes/{lote['id']}/revisar", data={"accion": "aprobar"})
         self.assertEqual(r.status_code, 400)
         self.assertEqual(self.lote("id = ?", (lote["id"],))["estado"], "por_aprobar")
 
-    # ------------------------------------------------------------ flujo del negocio
+    # ------------------------------------------------------------ flujo del lote
     def test_flujo_completo_recepcion_aprobacion_y_certificado(self):
         productor = self.uno("SELECT id FROM empresas WHERE nombre = 'Agrícola El Manzano'")["id"]
         exportadora = self.uno("SELECT id FROM empresas WHERE nombre = 'Exportadora Andes Fruit'")["id"]
-        self.entrar("operador")
+        self.entrar("trabajador")
         r = self.c.post("/lotes/nuevo", content_type="multipart/form-data", data={
             "csrf": self.token(), "productor_id": productor, "exportadora_id": exportadora, "variedad": "Gala",
             "bins": "12", "linea": "1", "sensibilidad": "normal",
@@ -226,7 +217,7 @@ class PruebaWeb(unittest.TestCase):
         self.assertEqual((lote["estado"], lote["total"], lote["buena"]), ("por_aprobar", 10, 6))
         self.assertRegex(lote["codigo"], r"^L-\d{4}-\d{4}$")
 
-        self.entrar("jefe_planta")
+        self.entrar("admin")
         r = self.c.post(f"/lotes/{lote_id}/revisar", data={"csrf": self.token(), "accion": "aprobar",
                                                             "conteo_manual": "9"})
         self.assertEqual(r.status_code, 302)
@@ -241,100 +232,118 @@ class PruebaWeb(unittest.TestCase):
         self.assertIn("No reemplaza la inspección", html)
         self.assertIn("No hay un certificado válido", self.c.get("/verificar?codigo=AV-0000-XXXXXX").get_data(as_text=True))
 
-        self.entrar("operador")   # un lote aprobado ya no acepta análisis
+        self.entrar("trabajador")   # un lote aprobado ya no acepta muestras
         r = self.c.post(f"/lotes/{lote_id}/analisis", content_type="multipart/form-data",
                         data={"csrf": self.token(), "archivo": (io.BytesIO(b"x"), "otra.jpg")})
         self.assertEqual(r.status_code, 403)
 
     def test_rechazo_exige_motivo_y_reanalisis_vuelve_a_revision(self):
         lote = self.lote("estado = 'por_aprobar'")
-        self.entrar("jefe_planta")
+        self.entrar("admin")
         self.c.post(f"/lotes/{lote['id']}/revisar", data={"csrf": self.token(), "accion": "rechazar"})
         self.assertEqual(self.lote("id = ?", (lote["id"],))["estado"], "por_aprobar")
         self.c.post(f"/lotes/{lote['id']}/revisar", data={"csrf": self.token(), "accion": "rechazar",
                                                            "observacion": "Repetir con más luz"})
         self.assertEqual(self.lote("id = ?", (lote["id"],))["estado"], "rechazado")
-        self.entrar("operador")
+        self.entrar("trabajador")
         self.c.post(f"/lotes/{lote['id']}/analisis", content_type="multipart/form-data",
                     data={"csrf": self.token(), "archivo": (io.BytesIO(b"x"), "nueva.png")})
         self.assertEqual(self.lote("id = ?", (lote["id"],))["estado"], "por_aprobar")
 
     def test_formato_no_soportado(self):
         lote = self.lote("estado = 'por_aprobar'")
-        self.entrar("operador")
+        self.entrar("trabajador")
         r = self.c.post(f"/lotes/{lote['id']}/analisis", content_type="multipart/form-data",
                         data={"csrf": self.token(), "archivo": (io.BytesIO(b"x"), "planilla.xlsx")}, follow_redirects=True)
         self.assertIn("Formato no soportado", r.get_data(as_text=True))
 
-    def test_cuota_del_plan_basico(self):
-        empresa = self.uno("SELECT id FROM empresas WHERE nombre = 'Agrícola Santa Rosa'")["id"]
-        usuario = self.uno("SELECT id FROM usuarios WHERE email = 'productor@santarosa.demo'")["id"]
-        con = self.db()
-        usados = con.execute("SELECT COUNT(*) FROM analisis WHERE empresa_id = ? AND lote_id IS NULL AND creado_en >= ?",
-                             (empresa, inicio_mes())).fetchone()[0]
-        for _ in range(10 - usados):   # llenar la cuota de 10 del plan Básico
-            con.execute("""INSERT INTO analisis (empresa_id, usuario_id, tipo, nombre_archivo, archivo_entrada,
-                           sensibilidad, estado, creado_en) VALUES (?, ?, 'foto', 'x.jpg', 'x', 65, 'listo', ?)""",
-                        (empresa, usuario, datetime.now().isoformat(timespec="seconds")))
-        con.commit()
-        con.close()
-        self.entrar_con("productor@santarosa.demo")
-        r = self.c.post("/productor/analisis", content_type="multipart/form-data",
-                        data={"csrf": self.token(), "archivo": (io.BytesIO(b"x"), "bin.jpg")})
-        self.assertTrue(r.headers["Location"].endswith("/productor/plan"))
-        self.assertEqual(self.uno("""SELECT COUNT(*) AS n FROM analisis WHERE empresa_id = ? AND lote_id IS NULL
-                                     AND creado_en >= ?""", (empresa, inicio_mes()))["n"], 10)
-        self.assertEqual(self.c.get("/lotes.csv").status_code, 302)   # CSV es del plan Pro
-
-    def test_error_de_analisis_no_expone_rutas_ni_consume_cuota(self):
-        from src.web.rutas_productor import cuota
-
+    def test_error_de_analisis_no_expone_rutas(self):
         def falla(tipo, entrada, *args):
             raise RuntimeError(f"No se pudo leer la imagen: {entrada}")
         self.app.extensions["cola"].analizador = falla
-        usuario = self.uno("""SELECT u.*, e.plan AS empresa_plan FROM usuarios u JOIN empresas e ON e.id = u.empresa_id
-                              WHERE u.email = 'productor@elmanzano.demo'""")
-        with self.app.app_context():
-            antes = cuota(usuario)["usados"]
-        self.entrar("productor")
-        r = self.c.post("/productor/analisis", content_type="multipart/form-data",
-                        data={"csrf": self.token(), "archivo": (io.BytesIO(b"no es una imagen"), "bin.jpg")})
-        a = self.uno("SELECT * FROM analisis WHERE id = ?", (int(r.headers["Location"].rsplit("/", 1)[-1]),))
+        lote = self.lote("estado = 'por_aprobar'")
+        self.entrar("trabajador")
+        self.c.post(f"/lotes/{lote['id']}/analisis", content_type="multipart/form-data",
+                    data={"csrf": self.token(), "archivo": (io.BytesIO(b"no es una imagen"), "bin.jpg")})
+        a = self.uno("SELECT * FROM analisis WHERE lote_id = ? ORDER BY id DESC LIMIT 1", (lote["id"],))
         self.assertEqual(a["estado"], "error")
         self.assertEqual(a["mensaje_error"], "El archivo no es una imagen válida o está dañado.")
-        with self.app.app_context():
-            self.assertEqual(cuota(usuario)["usados"], antes)
 
-    def test_productor_no_puede_subir_video(self):
-        self.entrar("productor")
-        r = self.c.post("/productor/analisis", content_type="multipart/form-data", follow_redirects=True,
-                        data={"csrf": self.token(), "archivo": (io.BytesIO(b"x"), "cinta.mp4")})
-        self.assertIn("plan Packing", r.get_data(as_text=True))
-
-    def test_admin_aprueba_cambio_de_plan(self):
-        solicitud = self.uno("SELECT * FROM solicitudes WHERE estado = 'pendiente'")
-        self.entrar("admin")
-        self.assertIn("Solicitudes de cambio de plan", self.c.get("/admin/").get_data(as_text=True))
-        self.c.post(f"/admin/solicitudes/{solicitud['id']}", data={"csrf": self.token(), "accion": "aprobar"})
-        plan = self.uno("SELECT plan FROM empresas WHERE id = ?", (solicitud["empresa_id"],))["plan"]
-        self.assertEqual(plan, "productor_pro")
-
-    def test_admin_valida_rol_contra_tipo_de_empresa(self):
+    # ------------------------------------------------------------ usuarios y panel del admin
+    def test_admin_crea_trabajador_y_solo_ofrece_dos_roles(self):
+        packing = self.uno("SELECT id FROM empresas WHERE nombre = 'Packing Los Robles'")["id"]
         exportadora = self.uno("SELECT id FROM empresas WHERE tipo = 'exportadora'")["id"]
         self.entrar("admin")
-        r = self.c.post("/admin/usuarios", follow_redirects=True, data={
-            "csrf": self.token(), "nombre": "X", "email": "x@demo.cl", "clave": "12345678", "rol": "operador",
-            "empresa_id": exportadora})
-        self.assertIn("debe pertenecer", r.get_data(as_text=True))
-        self.assertIsNone(self.uno("SELECT 1 FROM usuarios WHERE email = 'x@demo.cl'"))
+        html = self.c.get("/admin/usuarios").get_data(as_text=True)
+        self.assertIn('value="trabajador"', html)
+        self.assertNotIn('value="productor"', html)
+        casos = [("productor", packing, "Completa nombre"),            # rol desactivado
+                 ("trabajador", exportadora, "debe pertenecer")]       # trabajador fuera de un packing
+        for rol, empresa, mensaje in casos:
+            with self.subTest(rol=rol):
+                r = self.c.post("/admin/usuarios", follow_redirects=True, data={
+                    "csrf": self.token(), "nombre": "X", "email": "x@demo.cl", "clave": "12345678", "rol": rol,
+                    "empresa_id": empresa})
+                self.assertIn(mensaje, r.get_data(as_text=True))
+                self.assertIsNone(self.uno("SELECT 1 FROM usuarios WHERE email = 'x@demo.cl'"))
+        self.c.post("/admin/usuarios", data={"csrf": self.token(), "nombre": "Nuevo", "email": "Nuevo@Demo.cl",
+                                             "clave": "12345678", "rol": "trabajador", "empresa_id": packing})
+        self.assertEqual(self.uno("SELECT rol FROM usuarios WHERE email = 'nuevo@demo.cl'")["rol"], "trabajador")
+        self.c.post("/salir", data={"csrf": self.token()})
+        self.assertTrue(self.entrar_con("nuevo@demo.cl", "12345678").headers["Location"].endswith("/planta/turno"))
 
-    def test_jefe_descarga_csv_de_su_planta(self):
-        self.entrar("jefe_planta")
+    def test_panel_del_admin_muestra_datos_reales_de_la_base(self):
+        por_aprobar = self.uno("SELECT COUNT(*) AS n FROM lotes WHERE estado = 'por_aprobar'")["n"]
+        lotes = self.uno("SELECT COUNT(*) AS n FROM lotes")["n"]
+        pendiente = self.lote("estado = 'por_aprobar'")
+        self.entrar("admin")
+        html = self.c.get("/admin/").get_data(as_text=True)
+        motor = "PostgreSQL" if self.app.config["DB_MOTOR"] == "postgresql" else "SQLite local"
+        self.assertIn(motor, html)                                    # motor de la base en uso
+        self.assertRegex(html, rf"(?s)Lotes por aprobar</h2>.*?<div class=\"indicador-valor\">{por_aprobar}<")
+        self.assertIn(f"{lotes} / ", html)                            # lotes / análisis en la tarjeta Sistema
+        self.assertIn(pendiente["codigo"], html)                      # lista "Por aprobar", con su espera
+        for texto in ("Fruta que no pasa", "Error del conteo", "Calidad por productor", "Ver datos en tabla"):
+            self.assertIn(texto, html)
+
+    def test_panel_del_admin_filtra_por_periodo(self):
+        self.entrar("admin")
+        for periodo, columnas in (("7", 7), ("30", 30), ("90", 13), ("999", 30)):   # 90 días = 13 semanas
+            with self.subTest(periodo=periodo):
+                html = self.c.get(f"/admin/?periodo={periodo}").get_data(as_text=True)
+                elegido = {"999": "30"}.get(periodo, periodo)
+                self.assertIn(f'periodo={elegido}" aria-current="true"', html)   # inválido -> 30 días
+                grafico = html.split('aria-label="Manzanas contadas por', 1)[1].split('class="grafico-x"', 1)[0]
+                self.assertEqual(grafico.count('class="col"'), columnas)
+
+    def test_estados_y_orden_por_productor_en_el_panel(self):
+        # Un lote reciente de "Agrícola Los Aromos" con 40 % que no pasa: debe quedar primero y en "Revisar"
+        lote_id = self.lote_nuevo()
+        con = self.db()
+        aromos = con.execute("SELECT id FROM empresas WHERE nombre = 'Agrícola Los Aromos'").fetchone()[0]
+        con.execute("UPDATE lotes SET productor_id = ? WHERE id = ?", (aromos, lote_id))
+        con.commit()
+        con.close()
+        self.analizador_por_caras([(6, 0, 4)])
+        self.c.post(f"/lotes/{lote_id}/analisis", content_type="multipart/form-data",
+                    data={"csrf": self.token(), "archivo": (io.BytesIO(b"x"), "bin.jpg")})
+        self.entrar("admin")
+        html = self.c.get("/admin/?periodo=7").get_data(as_text=True)
+        lista = html.split('class="lista-medidores"', 1)[1].split("</ul>", 1)[0]
+        primero = re.search(r"<strong>([^<]+)</strong>", lista).group(1)
+        self.assertEqual(primero, "Agrícola Los Aromos")
+        self.assertIn("semaforo-revisar", lista.split("</li>", 1)[0])
+        pct = float(re.search(r'lm-pct">([\d,]+) %', lista).group(1).replace(",", "."))
+        self.assertGreater(pct, 10.0)                                 # sobre el máximo -> "Revisar"
+
+    def test_descarga_csv(self):
+        self.entrar("admin")
         r = self.c.get("/lotes.csv")
         self.assertEqual(r.status_code, 200)
-        texto = r.get_data(as_text=True)
-        self.assertTrue(texto.startswith("﻿codigo;fecha;packing"))
-        self.assertNotIn("Valle Verde", texto)
+        self.assertTrue(r.get_data(as_text=True).startswith("\ufeffcodigo;fecha;packing"))
+        codigo = self.lote("packing_nombre = 'Packing Los Robles'")["codigo"]
+        self.entrar_con("trabajador@valleverde.demo")
+        self.assertNotIn(codigo, self.c.get("/lotes.csv").get_data(as_text=True))   # otra planta: no lo ve
 
     # ------------------------------------------------------------ reglas del negocio
     def test_reglas_de_negocio(self):
@@ -347,153 +356,14 @@ class PruebaWeb(unittest.TestCase):
         self.assertEqual(SENSIBILIDADES["foto"]["normal"], 100 - round(CONF_FOTO_DEFAULT * 100))
         self.assertEqual(SENSIBILIDADES["video"]["normal"], 100 - round(CONF_DEFAULT * 100))
 
-    def test_demo_crea_una_cuenta_por_rol_y_lotes_en_todos_los_estados(self):
+    def test_demo_crea_los_dos_roles_y_lotes_en_todos_los_estados(self):
         roles = {r["rol"] for r in self.db().execute("SELECT rol FROM usuarios")}
-        self.assertEqual(roles, {"admin", "jefe_planta", "operador", "productor", "exportador"})
+        self.assertEqual(roles, {"admin", "trabajador"})
         estados = {r["estado"] for r in self.db().execute("SELECT estado FROM lotes")}
         self.assertEqual(estados, {"recepcionado", "por_aprobar", "aprobado", "rechazado"})
 
-    # ------------------------------------------------------------ pagos con Webpay
-    def iniciar_pago(self):
-        """Productor Básico (Santa Rosa) empieza a pagar el plan Pro. Devuelve (respuesta, pago)."""
-        self.entrar_con("productor@santarosa.demo")
-        r = self.c.post("/pagos/iniciar", data={"csrf": self.token(), "plan": "productor_pro"})
-        return r, self.uno("SELECT * FROM pagos ORDER BY id DESC LIMIT 1")
-
-    def volver_del_banco(self, **datos):
-        """El banco redirige desde otro sitio: sin cookie de sesión ni token CSRF."""
-        return self.app.test_client().post("/pagos/retorno", data=datos)
-
-    def plan_de(self, email):
-        return self.uno("""SELECT e.plan, e.plan_vence FROM empresas e JOIN usuarios u ON u.empresa_id = e.id
-                           WHERE u.email = ?""", (email,))
-
-    def test_webpay_cobra_el_plan_con_iva_y_redirige_al_banco(self):
-        r, pago = self.iniciar_pago()
-        html = r.get_data(as_text=True)
-        self.assertIn("https://webpay.test/pagar", html)
-        self.assertIn('name="token_ws" value="tok1"', html)
-        self.assertEqual((pago["neto"], pago["monto"], pago["estado"]), (9990, 11888, "pendiente"))   # 9.990 + 19 %
-        self.assertEqual(self.app.config["WEBPAY"].creadas[0]["monto"], 11888)
-        self.assertLessEqual(len(pago["buy_order"]), 26)
-
-    def test_pago_autorizado_activa_el_plan_por_30_dias(self):
-        _, pago = self.iniciar_pago()
-        r = self.volver_del_banco(token_ws="tok1")
-        self.assertEqual(r.status_code, 302)
-        self.assertTrue(r.headers["Location"].endswith(f"/pagos/{pago['id']}"))
-        plan = self.plan_de("productor@santarosa.demo")
-        self.assertEqual(plan["plan"], "productor_pro")
-        dias = (datetime.fromisoformat(plan["plan_vence"]) - datetime.now()).days
-        self.assertIn(dias, (29, 30))
-        cerrado = self.uno("SELECT * FROM pagos WHERE id = ?", (pago["id"],))
-        self.assertEqual((cerrado["estado"], cerrado["tarjeta"], cerrado["autorizacion"]), ("autorizado", "6623", "1213"))
-        self.assertIsNone(self.uno("SELECT 1 FROM solicitudes WHERE estado = 'pendiente' AND plan_solicitado = 'productor_pro'"))
-        html = self.c.get(f"/pagos/{pago['id']}").get_data(as_text=True)
-        self.assertIn("Plan Productor Pro activo", html)
-        self.assertIn("$11.888", html)
-
-    def test_pago_rechazado_no_cambia_el_plan(self):
-        self.iniciar_pago()
-        self.app.config["WEBPAY"].respuesta = {"status": "FAILED", "response_code": -1}
-        self.volver_del_banco(token_ws="tok1")
-        self.assertEqual(self.plan_de("productor@santarosa.demo")["plan"], "productor_basico")
-        self.assertEqual(self.uno("SELECT estado FROM pagos")["estado"], "rechazado")
-
-    def test_pago_con_monto_distinto_no_se_acepta(self):
-        self.iniciar_pago()
-        self.app.config["WEBPAY"].respuesta = {"amount": 100}
-        self.volver_del_banco(token_ws="tok1")
-        self.assertEqual(self.plan_de("productor@santarosa.demo")["plan"], "productor_basico")
-        self.assertEqual(self.uno("SELECT estado FROM pagos")["estado"], "rechazado")
-
-    def test_pago_cancelado_en_el_banco_no_cobra(self):
-        _, pago = self.iniciar_pago()
-        r = self.app.test_client().get("/pagos/retorno", query_string={
-            "TBK_TOKEN": "tok1", "TBK_ORDEN_COMPRA": pago["buy_order"], "TBK_ID_SESION": "s"})
-        self.assertEqual(r.status_code, 302)
-        self.assertEqual(self.uno("SELECT estado FROM pagos")["estado"], "anulado")
-        self.assertEqual(self.plan_de("productor@santarosa.demo")["plan"], "productor_basico")
-        self.assertEqual(self.app.config["WEBPAY"].confirmadas, [])
-
-    def test_volver_dos_veces_del_banco_confirma_una_sola_vez(self):
-        self.iniciar_pago()
-        self.volver_del_banco(token_ws="tok1")
-        self.volver_del_banco(token_ws="tok1")
-        self.assertEqual(self.app.config["WEBPAY"].confirmadas, ["tok1"])
-
-    def test_retorno_con_token_desconocido_es_404(self):
-        self.assertEqual(self.volver_del_banco(token_ws="inventado").status_code, 404)
-
-    def test_solo_el_productor_inicia_pagos_y_solo_ve_los_suyos(self):
-        for rol in ("operador", "exportador", "admin"):
-            self.entrar(rol)
-            r = self.c.post("/pagos/iniciar", data={"csrf": self.token(), "plan": "productor_pro"})
-            self.assertEqual(r.status_code, 403, rol)
-        _, pago = self.iniciar_pago()
-        self.entrar("productor")                                    # otra empresa (El Manzano)
-        self.assertEqual(self.c.get(f"/pagos/{pago['id']}").status_code, 404)
-
-    def test_plan_gratis_o_inexistente_no_se_paga(self):
-        self.entrar_con("productor@santarosa.demo")
-        for plan in ("productor_basico", "packing", "inventado"):
-            self.c.post("/pagos/iniciar", data={"csrf": self.token(), "plan": plan})
-        self.assertIsNone(self.uno("SELECT 1 FROM pagos"))
-
-    def test_plan_vencido_vuelve_al_gratuito(self):
-        con = self.db()
-        con.execute("""UPDATE empresas SET plan_vence = '2020-01-01T00:00:00'
-                       WHERE id = (SELECT empresa_id FROM usuarios WHERE email = 'productor@elmanzano.demo')""")
-        con.commit()
-        con.close()
-        self.entrar_con("productor@elmanzano.demo")
-        self.c.get("/productor/plan")
-        self.assertEqual(self.plan_de("productor@elmanzano.demo")["plan"], "productor_basico")
-
-    def test_falla_de_transbank_no_deja_pago_pendiente(self):
-        from src.web.webpay import ErrorWebpay
-
-        def falla(*_):
-            raise ErrorWebpay("sin conexión")
-        self.app.config["WEBPAY"].crear = falla
-        self.entrar_con("productor@santarosa.demo")
-        r = self.c.post("/pagos/iniciar", data={"csrf": self.token(), "plan": "productor_pro"}, follow_redirects=True)
-        self.assertIn("No pudimos conectar con Webpay", r.get_data(as_text=True))
-        self.assertEqual(self.uno("SELECT estado FROM pagos")["estado"], "error")
-
-    def test_url_publica_define_la_url_de_retorno_del_banco(self):
-        self.app.config["URL_PUBLICA"] = "https://app.ejemplo.cl"
-        self.iniciar_pago()
-        self.assertEqual(self.app.config["WEBPAY"].creadas[0]["url_retorno"], "https://app.ejemplo.cl/pagos/retorno")
-
-    def test_produccion_exige_https_para_cobrar(self):
-        self.app.config["WEBPAY"].es_prueba = False
-        self.app.config["URL_PUBLICA"] = "http://app.ejemplo.cl"
-        _, pago = self.iniciar_pago()
-        self.assertIsNone(pago)                                     # no se creó ningún cobro
-        self.assertEqual(self.app.config["WEBPAY"].creadas, [])
-        self.app.config["URL_PUBLICA"] = "https://app.ejemplo.cl"
-        _, pago = self.iniciar_pago()
-        self.assertEqual(pago["estado"], "pendiente")
-
-    def test_pago_que_nunca_volvio_del_banco_se_anula(self):
-        _, pago = self.iniciar_pago()
-        con = self.db()
-        con.execute("UPDATE pagos SET creado_en = '2020-01-01T00:00:00' WHERE id = ?", (pago["id"],))
-        con.commit()
-        con.close()
-        self.c.get("/productor/plan")
-        self.assertEqual(self.uno("SELECT estado FROM pagos WHERE id = ?", (pago["id"],))["estado"], "anulado")
-
-    def test_comprobante_muestra_medio_de_pago_y_cuotas(self):
-        _, pago = self.iniciar_pago()
-        self.app.config["WEBPAY"].respuesta = {"payment_type_code": "VC", "installments_number": 3}
-        self.volver_del_banco(token_ws="tok1")
-        html = self.c.get(f"/pagos/{pago['id']}").get_data(as_text=True)
-        self.assertIn("Crédito en cuotas", html)
-        self.assertIn("Cuotas", html)
-
     def test_cliente_webpay_usa_integracion_por_defecto_y_exige_llaves_en_produccion(self):
+        # Los pagos están desactivados en la interfaz, pero el cliente sigue en el código para reactivarlos
         from src.web.webpay import ClienteWebpay
         c = ClienteWebpay(ambiente="integracion")
         self.assertTrue(c.es_prueba)
@@ -503,9 +373,9 @@ class PruebaWeb(unittest.TestCase):
 
     # ------------------------------------------------------------ recepción por bandeja, calidad y auditoría
     def lote_nuevo(self):
-        """Lote recién recibido, sin análisis, de la planta del operador demo."""
+        """Lote recién recibido por el trabajador demo, sin análisis."""
         productor = self.uno("SELECT id FROM empresas WHERE nombre = 'Agrícola El Manzano'")["id"]
-        self.entrar("operador")
+        self.entrar("trabajador")
         r = self.c.post("/lotes/nuevo", content_type="multipart/form-data", data={
             "csrf": self.token(), "productor_id": productor, "variedad": "Gala", "linea": "1"})
         return int(r.headers["Location"].rsplit("/", 1)[-1])
@@ -612,20 +482,24 @@ class PruebaWeb(unittest.TestCase):
         cuerpo = json.loads(r.get_data(as_text=True))
         self.assertEqual(cuerpo["sha256_original"], a["sha256_entrada"])
         self.assertEqual(len(cuerpo["detecciones"]), 2)
-        self.entrar_con("productor@santarosa.demo")            # otro productor: ni lo ve
+        self.entrar_con("trabajador@valleverde.demo")           # trabajador de otra planta: ni lo ve
         self.assertEqual(self.c.get(f"/analisis/{a['id']}/detecciones.json").status_code, 404)
 
-    def test_el_certificado_exige_firma_del_jefe_de_planta(self):
+    def test_el_certificado_exige_firma_del_admin(self):
         lote = self.lote("estado = 'por_aprobar'")
-        self.entrar("operador")
-        r = self.c.post(f"/lotes/{lote['id']}/revisar", data={"csrf": self.token(), "accion": "aprobar"})
-        self.assertEqual(r.status_code, 403)
+        self.entrar("trabajador")
+        for accion in ("aprobar", "rechazar"):
+            r = self.c.post(f"/lotes/{lote['id']}/revisar", data={"csrf": self.token(), "accion": accion,
+                                                                   "observacion": "x"})
+            self.assertEqual(r.status_code, 403)
+        self.assertNotIn("Aprobar y emitir certificado", self.c.get(f"/lotes/{lote['id']}").get_data(as_text=True))
         self.assertIsNone(self.lote("id = ?", (lote["id"],))["certificado"])
-        self.entrar("jefe_planta")
+        self.entrar("admin")
+        self.assertIn("Aprobar y emitir certificado", self.c.get(f"/lotes/{lote['id']}").get_data(as_text=True))
         self.c.post(f"/lotes/{lote['id']}/revisar", data={"csrf": self.token(), "accion": "aprobar"})
         aprobado = self.lote("id = ?", (lote["id"],))
-        jefe = self.uno("SELECT id FROM usuarios WHERE rol = 'jefe_planta' AND empresa_id = ?", (lote["packing_id"],))
-        self.assertEqual((aprobado["estado"], aprobado["revisado_por"]), ("aprobado", jefe["id"]))
+        admin = self.uno("SELECT id FROM usuarios WHERE email = 'admin@losrobles.demo'")
+        self.assertEqual((aprobado["estado"], aprobado["revisado_por"]), ("aprobado", admin["id"]))
         self.assertIsNotNone(aprobado["revisado_en"])
 
     def test_csv_del_lote_trae_bandejas_y_auditoria(self):
@@ -633,7 +507,7 @@ class PruebaWeb(unittest.TestCase):
         self.analizador_por_caras([(6, 3, 1), (4, 3, 3)])
         self.c.post(f"/lotes/{lote_id}/bandeja", content_type="multipart/form-data", data={
             "csrf": self.token(), "archivo_a": (io.BytesIO(b"x"), "a.jpg"), "archivo_b": (io.BytesIO(b"y"), "b.jpg")})
-        self.entrar("jefe_planta")
+        self.entrar("admin")
         html = self.c.get(f"/lotes/{lote_id}").get_data(as_text=True)
         self.assertIn(f"/lotes/{lote_id}/resultados.csv", html)
         r = self.c.get(f"/lotes/{lote_id}/resultados.csv")
@@ -661,6 +535,15 @@ class PruebaWeb(unittest.TestCase):
             INSERT INTO analisis (empresa_id, usuario_id, tipo, nombre_archivo, archivo_entrada, sensibilidad, estado,
                                   total, buena, detalle, no_pasa, pudricion, creado_en)
             VALUES (1, 1, 'foto', 'vieja.jpg', 'x', 65, 'listo', 7, 5, 1, 1, 0, '2026-01-01T00:00:00');
+            CREATE TABLE usuarios (id INTEGER PRIMARY KEY AUTOINCREMENT, nombre TEXT NOT NULL,
+                email TEXT NOT NULL UNIQUE COLLATE NOCASE, clave_hash TEXT NOT NULL,
+                rol TEXT NOT NULL CHECK (rol IN ('admin','jefe_planta','operador','productor','exportador')),
+                empresa_id INTEGER NOT NULL REFERENCES empresas(id), activo INTEGER NOT NULL DEFAULT 1,
+                creado_en TEXT NOT NULL, ultimo_acceso TEXT);
+            INSERT INTO empresas (nombre, tipo, plan, creada_en) VALUES ('P', 'packing', 'packing', '2026');
+            INSERT INTO usuarios (id, nombre, email, clave_hash, rol, empresa_id, creado_en) VALUES
+                (7, 'J', 'j@x.cl', 'h', 'jefe_planta', 1, '2026'), (8, 'O', 'o@x.cl', 'h', 'operador', 1, '2026'),
+                (9, 'P', 'p@x.cl', 'h', 'productor', 1, '2026');
         """)
         con.close()
         inicializar(ruta)
@@ -669,7 +552,10 @@ class PruebaWeb(unittest.TestCase):
         self.assertTrue({"sha256_entrada", "modelo_version", "conf_usada", "iou_usado", "detecciones_json",
                          "bandeja", "cara"} <= columnas)
         self.assertEqual(con.execute("SELECT total FROM v_muestras").fetchone()["total"], 7)
+        roles = dict(con.execute("SELECT id, rol FROM usuarios").fetchall())   # mismos ids: las referencias siguen
+        self.assertEqual(roles, {7: "admin", 8: "trabajador", 9: "productor"})
         con.close()
+        inicializar(ruta)   # idempotente: la segunda vez no cambia nada
 
 
 if __name__ == "__main__":

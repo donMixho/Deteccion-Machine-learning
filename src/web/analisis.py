@@ -16,7 +16,7 @@ import numpy as np
 
 from src.utils.config import RAIZ, cargar_config
 from src.utils.s3_helper import subir_resultados
-from src.web.db import conectar
+from src.web.db import conectar, es_postgres
 from src.web.negocio import ahora_iso
 
 MODELO = RAIZ / "models" / "best.pt"
@@ -110,7 +110,9 @@ class ColaAnalisis:
     """Un hilo trabajador procesa los análisis en orden (la CPU no se reparte entre videos)."""
 
     def __init__(self, db_ruta: Path, datos: Path, analizador=analizar_con_yolo, sincrona: bool = False):
-        self.db_ruta, self.datos = Path(db_ruta), Path(datos)
+        # db_ruta: URL de PostgreSQL (se deja tal cual) o ruta del archivo SQLite
+        self.db_ruta = db_ruta if es_postgres(db_ruta) else Path(db_ruta)
+        self.datos = Path(datos)
         self.analizador, self.sincrona = analizador, sincrona
         self.progreso = {}                       # analisis_id -> 0..1 (solo mientras procesa)
         self._cola = queue.Queue()

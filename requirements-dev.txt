@@ -1,0 +1,4 @@
+# Solo para desarrollo y pruebas (no hace falta en el servidor)
+-r requirements.txt
+# PostgreSQL embebido para correr las pruebas con PostgreSQL sin instalarlo ni usar Docker
+pgserver

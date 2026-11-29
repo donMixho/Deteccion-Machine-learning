@@ -1,102 +1,159 @@
 {% extends "panel.html" %}
 {% import "_macros.html" as m with context %}
 {% import "_graficos.html" as gr with context %}
-{% block titulo %}Panel del negocio · AppleVision Chile{% endblock %}
+{% block titulo %}Panel · AppleVision Chile{% endblock %}
 {% block contenido %}
 <div class="titulo-pagina">
-  <div><h1>Panel del negocio</h1><p>Ingresos, clientes y uso de la plataforma. Este mes desde el día 1.</p></div>
+  <div><h1>Panel de la planta</h1><p>Últimos {{ periodos[dias] }}, comparados con los {{ periodos[dias] }} anteriores. Datos reales de la base.</p></div>
   <div class="acciones">
-    <a class="boton" href="{{ url_for('admin.empresas') }}">{{ icono('empresa') }}Empresas y planes</a>
-    <a class="boton boton-primario" href="{{ url_for('admin.usuarios') }}">{{ icono('usuarios') }}Crear usuario</a>
+    <nav class="selector-periodo" aria-label="Período del panel">
+      {% for d, nombre in periodos.items() %}<a href="{{ url_for('admin.panel', periodo=d) }}"{% if d == dias %} aria-current="true"{% endif %}>{{ nombre }}</a>{% endfor %}
+    </nav>
+    <a class="boton boton-primario" href="{{ url_for('lotes.nuevo') }}">{{ icono('nuevo') }}Recibir lote</a>
   </div>
 </div>
 
-<div class="kpis">
-  {{ m.kpi('Ingreso mensual recurrente (MRR)', mrr|clp, 'Suscripciones activas + IVA · ' ~ (mrr * 12)|clp ~ ' al año', 'kpi-heroe') }}
-  {{ m.kpi('Clientes activos', (tipos.values()|sum)|num, tipos['packing'] ~ ' packings · ' ~ tipos['productor'] ~ ' productores · ' ~ tipos['exportadora'] ~ ' exportadoras') }}
-  {{ m.kpi('Análisis este mes', analisis_mes|num, manzanas_mes|num ~ ' manzanas contadas') }}
-  {{ m.kpi('Certificados este mes', certificados_mes|num, usuarios_activos|num ~ ' usuarios activos') }}
-</div>
-
-{% if solicitudes %}
-<section class="tarjeta" style="margin-bottom: 16px; border-color: color-mix(in srgb, var(--detalle) 55%, var(--borde));">
-  <div class="tarjeta-cab"><div><h2>Solicitudes de cambio de plan</h2><p>Clientes que quieren subir de plan. Al aprobar, el cambio rige de inmediato.</p></div></div>
-  <div class="tabla-envoltura">
-    <table class="tabla">
-      <thead><tr><th>Empresa</th><th>Pide</th><th>Plan actual</th><th>Solicitado por</th><th>Fecha</th><th class="num">Ingreso extra</th><th></th></tr></thead>
-      <tbody>
-      {% for s in solicitudes %}
-      <tr>
-        <td class="fuerte">{{ s.empresa_nombre }}</td>
-        <td><span class="badge badge-plan">{{ PLANES[s.plan_solicitado].nombre }}</span></td>
-        <td>{{ PLANES[s.plan_actual].nombre }}</td>
-        <td>{{ s.usuario_nombre }}</td>
-        <td class="pequeno">{{ s.creada_en|fecha }}</td>
-        <td class="num">+{{ (PLANES[s.plan_solicitado].precio - PLANES[s.plan_actual].precio)|clp }} / mes</td>
-        <td class="acciones-celda">
-          <form method="post" action="{{ url_for('admin.resolver_solicitud', solicitud_id=s.id) }}" class="en-linea">
-            {{ m.csrf() }}
-            <button class="boton boton-chico boton-aprobar" name="accion" value="aprobar" type="submit">{{ icono('check') }}Aprobar</button>
-            <button class="boton boton-chico boton-peligro" name="accion" value="rechazar" type="submit">Rechazar</button>
-          </form>
-        </td>
-      </tr>
-      {% endfor %}
-      </tbody>
-    </table>
-  </div>
-</section>
+{% if sistema.respaldo %}
+<div class="aviso aviso-error" style="margin-bottom: 16px;">{{ icono('alerta') }}<span><strong>PostgreSQL no respondió al iniciar:</strong>
+  la web está guardando en la base SQLite local de respaldo. Revisa <code>DATABASE_URL</code> y reinicia el servidor.
+  {% if sistema.error %}<span class="pequeno mono">({{ sistema.error }})</span>{% endif %}</span></div>
 {% endif %}
 
-<div class="rejilla rejilla-2-1">
+{# KPI de decisión: valor, tendencia contra el período anterior, estado contra la meta y qué significa #}
+<section class="indicadores" aria-label="Indicadores del período">
+  {% for k in kpis %}
+  <article class="indicador">
+    <h2 class="indicador-etiqueta">{{ k.etiqueta }}</h2>
+    <div class="indicador-fila">
+      <div class="indicador-valor">{{ k.valor }}</div>
+      {% if k.estado %}<span class="badge semaforo-{{ k.estado.clave }}">{{ icono(k.estado.icono) }}{{ k.estado.texto }}</span>{% endif %}
+    </div>
+    <div class="tendencia tendencia-{{ k.tendencia.clase }}">{{ icono(k.tendencia.icono) }}<span>{{ k.tendencia.texto }}</span></div>
+    <p class="indicador-ayuda">{{ k.ayuda }}</p>
+  </article>
+  {% endfor %}
+</section>
+
+<div class="rejilla rejilla-2">
   <section class="tarjeta">
-    <div class="tarjeta-cab"><div><h2>Análisis por día</h2><p>Fotos y videos analizados en toda la plataforma, últimos 14 días.</p></div></div>
-    {{ gr.columnas(grafico, 'Análisis por día, últimos 14 días') }}
+    <div class="tarjeta-cab"><div><h2>Manzanas contadas {{ 'por semana' if semanal else 'por día' }}</h2><p>Volumen recibido en el período. Pasa el cursor por una barra para ver el detalle.</p></div></div>
+    {{ gr.columnas(volumen, 'Manzanas contadas ' ~ ('por semana' if semanal else 'por día')) }}
     <details class="datos"><summary>Ver datos en tabla</summary>
-      <table class="tabla tabla-compacta"><thead><tr><th>Día</th><th class="num">Análisis</th></tr></thead>
-        <tbody>{% for etiqueta, valor, _ in serie %}<tr><td>{{ etiqueta }}</td><td class="num">{{ valor }}</td></tr>{% endfor %}</tbody></table>
+      <table class="tabla tabla-compacta">
+        <thead><tr><th>{{ 'Semana del' if semanal else 'Día' }}</th><th class="num">Manzanas</th><th class="num">Muestras</th></tr></thead>
+        <tbody>{% for t in tramos %}<tr><td>{{ t.etiqueta }}</td><td class="num">{{ t.total|num }}</td><td class="num">{{ t.n }}</td></tr>{% endfor %}</tbody>
+      </table>
     </details>
   </section>
 
   <section class="tarjeta">
-    <div class="tarjeta-cab"><div><h2>Ingresos por plan</h2><p>Cada línea de packing cuenta como una unidad.</p></div></div>
-    <div class="tabla-envoltura">
-      <table class="tabla tabla-compacta">
-        <thead><tr><th>Plan</th><th class="num">Clientes</th><th class="num">Unid.</th><th class="num">MRR</th></tr></thead>
-        <tbody>
-        {% for plan, f in por_plan.items() %}
-        <tr><td>{{ PLANES[plan].nombre }}</td><td class="num">{{ f.clientes }}</td><td class="num">{{ f.unidades }}</td><td class="num">{{ f.mrr|clp }}</td></tr>
-        {% endfor %}
-        <tr><td class="fuerte">Total</td><td></td><td></td><td class="num fuerte">{{ mrr|clp }}</td></tr>
-        </tbody>
-      </table>
+    <div class="tarjeta-cab"><div><h2>Fruta que no pasa {{ 'por semana' if semanal else 'por día' }}</h2><p>En rojo, solo los {{ 'semanas' if semanal else 'días' }} sobre {{ umbral|num }} %: ahí conviene revisar los lotes.</p></div></div>
+    <div class="leyenda">
+      <span><i class="punto contexto"></i>Dentro del límite</span>
+      <span><i class="punto nopasa"></i>Sobre {{ umbral|num }} %</span>
+      <span><i class="linea-umbral"></i>Límite: {{ umbral|num }} %</span>
     </div>
-    <p class="nota">Precios en <code>src/web/negocio.py</code> (supuestos de MODELO_NEGOCIO.md).</p>
+    {{ gr.columnas(rechazo, 'Porcentaje de fruta que no pasa ' ~ ('por semana' if semanal else 'por día')) }}
+    <details class="datos"><summary>Ver datos en tabla</summary>
+      <table class="tabla tabla-compacta">
+        <thead><tr><th>{{ 'Semana del' if semanal else 'Día' }}</th><th class="num">No pasa</th><th class="num">De</th><th class="num">%</th></tr></thead>
+        <tbody>{% for t in tramos %}<tr><td>{{ t.etiqueta }}</td><td class="num">{{ t.no_pasa|num }}</td><td class="num">{{ t.total|num }}</td><td class="num">{{ porcentaje(t.no_pasa, t.total)|pct if t.total else '—' }}</td></tr>{% endfor %}</tbody>
+      </table>
+    </details>
   </section>
 </div>
 
-<section class="tarjeta">
-  <div class="tarjeta-cab"><div><h2>Últimos análisis</h2><p>Actividad reciente de todas las empresas.</p></div><a class="boton boton-chico" href="{{ url_for('lotes.lista') }}">Ver todos los lotes</a></div>
-  {% if recientes %}
+<div class="rejilla rejilla-2">
+  <section class="tarjeta">
+    <div class="tarjeta-cab"><div><h2>Calidad del período</h2><p>Cómo se reparte la fruta contada.</p></div></div>
+    {% if actual.total %}
+    {{ gr.segmentada(segmentos_periodo, etiqueta='Calidad del período') }}
+    {{ gr.leyenda() }}
+    <table class="tabla tabla-compacta">
+      <thead><tr><th>Categoría</th><th class="num">Manzanas</th><th class="num">%</th></tr></thead>
+      <tbody>{% for clave, nombre, clase in CATEGORIAS %}<tr><td>{{ m.cat(clase, nombre) }}</td><td class="num">{{ actual[clave]|num }}</td><td class="num">{{ porcentaje(actual[clave], actual.total)|pct }}</td></tr>{% endfor %}</tbody>
+    </table>
+    {% else %}{{ m.vacio('No hay muestras en este período.', ico='camara') }}{% endif %}
+  </section>
+
+  <section class="tarjeta">
+    <div class="tarjeta-cab"><div><h2>Calidad por productor</h2><p>Ordenados del que más fruta trae que no pasa al que menos.</p></div></div>
+    {% if productores %}
+    {{ gr.leyenda() }}
+    <ul class="lista-medidores">
+      {% for p in productores %}
+      <li>
+        <div class="lm-nombre"><strong>{{ p.nombre }}</strong><span>{{ p.lotes }} lote{{ 's' if p.lotes != 1 }} · {{ p.total|num }} manzanas</span></div>
+        <div class="lm-barra">{{ gr.segmentada(p.segmentos, delgada=true, etiqueta='Calidad de ' ~ p.nombre) }}</div>
+        <div class="lm-cifra"><span class="lm-pct">{{ p.pct_no_pasa|pct }}</span><span class="badge semaforo-{{ p.estado.clave }}">{{ icono(p.estado.icono) }}{{ p.estado.texto }}</span></div>
+      </li>
+      {% endfor %}
+    </ul>
+    <p class="nota">La cifra es el % que no pasa. Meta: hasta {{ meta|num }} %; sobre {{ umbral|num }} %, revisar.</p>
+    {% else %}{{ m.vacio('No hay lotes analizados en este período.', ico='lotes') }}{% endif %}
+  </section>
+</div>
+
+<section class="tarjeta" style="margin-bottom: 16px;">
+  <div class="tarjeta-cab">
+    <div><h2>Por aprobar</h2><p>Lotes analizados que esperan tu revisión y firma, del más antiguo al más nuevo.</p></div>
+    <a class="boton boton-chico" href="{{ url_for('lotes.lista', estado='por_aprobar') }}">Ver en Lotes</a>
+  </div>
+  {% if por_aprobar %}
   <div class="tabla-envoltura">
     <table class="tabla">
-      <thead><tr><th></th><th>Fecha</th><th>Empresa</th><th>Usuario</th><th>Tipo</th><th>Lote</th><th class="num">Contadas</th><th>Estado</th></tr></thead>
+      <thead><tr><th>Lote</th><th>Productor</th><th>Variedad</th><th class="num">Contadas</th><th class="num">No pasa</th><th>Espera</th><th></th></tr></thead>
       <tbody>
-      {% for a in recientes %}
+      {% for l, espera, estado in por_aprobar %}
       <tr>
-        <td>{{ m.miniatura(a) }}</td>
-        <td class="pequeno">{{ a.creado_en|fecha }}</td>
-        <td>{{ a.empresa_nombre }}</td>
-        <td>{{ a.usuario_nombre }}</td>
-        <td>{{ m.tipo_archivo(a.tipo) }}</td>
-        <td>{% if a.lote_id %}<a href="{{ url_for('lotes.detalle', lote_id=a.lote_id) }}">{{ a.lote_codigo }}</a>{% else %}<a href="{{ url_for('lotes.ver_analisis', analisis_id=a.id) }}">Análisis rápido</a>{% endif %}</td>
-        <td class="num">{{ a.total|num if a.estado == 'listo' else '—' }}</td>
-        <td>{{ m.estado_analisis(a.estado) }}</td>
+        <td><a class="fuerte" href="{{ url_for('lotes.detalle', lote_id=l.id) }}">{{ l.codigo }}</a><div class="pequeno suave">{{ l.packing_nombre }} · Línea {{ l.linea }}</div></td>
+        <td>{{ l.productor_nombre }}</td>
+        <td>{{ l.variedad }}</td>
+        <td class="num">{{ l.total|num }}</td>
+        <td class="num">{{ porcentaje(l.no_pasa, l.total)|pct if l.total else '—' }}</td>
+        <td><span class="badge semaforo-{{ estado.clave }}">{{ icono('reloj') }}{{ espera }}</span></td>
+        <td class="acciones-celda"><a class="boton boton-chico boton-primario" href="{{ url_for('lotes.detalle', lote_id=l.id) }}">Revisar</a></td>
       </tr>
       {% endfor %}
       </tbody>
     </table>
   </div>
-  {% else %}{{ m.vacio('Todavía no hay análisis en la plataforma.', ico='camara') }}{% endif %}
+  {% else %}{{ m.vacio('No hay lotes esperando aprobación.', ico='check') }}{% endif %}
 </section>
+
+<div class="rejilla rejilla-2-1">
+  <section class="tarjeta">
+    <div class="tarjeta-cab"><div><h2>Últimos análisis</h2><p>Muestras subidas por el equipo.</p></div></div>
+    {% if recientes %}
+    <div class="tabla-envoltura">
+      <table class="tabla">
+        <thead><tr><th></th><th>Fecha</th><th>Usuario</th><th>Muestra</th><th>Lote</th><th class="num">Contadas</th><th>Estado</th></tr></thead>
+        <tbody>
+        {% for a in recientes %}
+        <tr>
+          <td>{{ m.miniatura(a) }}</td>
+          <td class="pequeno">{{ a.creado_en|fecha }}</td>
+          <td>{{ a.usuario_nombre }}</td>
+          <td>{{ m.tipo_archivo(a.tipo) }}{% if a.cara %} · Cara {{ a.cara }}{% endif %}</td>
+          <td>{% if a.lote_id %}<a href="{{ url_for('lotes.detalle', lote_id=a.lote_id) }}">{{ a.lote_codigo }}</a>{% else %}—{% endif %}</td>
+          <td class="num">{{ a.total|num if a.estado == 'listo' else '—' }}</td>
+          <td>{{ m.estado_analisis(a.estado) }}</td>
+        </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% else %}{{ m.vacio('Todavía no hay análisis.', ico='camara') }}{% endif %}
+  </section>
+
+  <section class="tarjeta">
+    <div class="tarjeta-cab"><div><h2>Sistema</h2><p>Con qué está funcionando la plataforma.</p></div></div>
+    <dl class="ficha" style="grid-template-columns: 1fr;">
+      <div><dt>Base de datos</dt><dd>{{ sistema.motor }}{% if sistema.respaldo %} (respaldo){% endif %}</dd></div>
+      <div><dt>Modelo</dt><dd class="mono" style="overflow-wrap: anywhere;">{{ sistema.modelo or 'Sin models/best.pt' }}</dd></div>
+      <div><dt>Lotes / análisis</dt><dd>{{ sistema.lotes|num }} / {{ sistema.analisis|num }}{% if sistema.en_cola %} · {{ sistema.en_cola }} en cola{% endif %}</dd></div>
+      <div><dt>Usuarios activos</dt><dd>{{ sistema.usuarios }}</dd></div>
+    </dl>
+  </section>
+</div>
 {% endblock %}

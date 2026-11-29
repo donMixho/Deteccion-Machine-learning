@@ -6,7 +6,7 @@ Proyecto MLY1101 — Machine Learning | DUOC UC
 |---|---|---|
 | Modelo de visión | YOLO26 nano de 2 clases (`apple` / `damaged_apple`) que cuenta y clasifica en foto, video o cámara | `modelo.bat` |
 | App de escritorio | Estación de la línea: cámara, video o foto | `iniciar.bat` |
-| Plataforma web | Lotes, análisis, certificados y planes por rol ([modelo de negocio](MODELO_NEGOCIO.md)) | `iniciar_web.bat` → http://127.0.0.1:5000 |
+| Plataforma web | Lotes, muestras y certificados con 2 roles: admin y trabajador | `iniciar_web.bat` → http://127.0.0.1:5000 |
 
 ## Inicio rápido
 ```bash
@@ -27,7 +27,7 @@ python scripts/exportar_modelo.py --formato onnx --comparar   # una vez, tras in
 | Validar contra un conteo manual | `python -m src.vision.validar_conteo --video cinta.mp4 --manual 25` |
 | Revisar etiquetas | `python scripts/auditar_etiquetas.py --hoja reports/auditoria` |
 | Reentrenar | `python scripts/preparar_dataset_2clases.py` y `python scripts/entrenar_2clases.py` |
-| Correr las pruebas | `python -m pytest tests -q` (96 pruebas) |
+| Correr las pruebas | `python -m pytest tests -q` (125 pruebas, también contra PostgreSQL) |
 
 - Usa siempre `--modelo models/best.pt`: sin esa opción se carga el YOLO base, que no conoce nuestras manzanas.
 - Sin activar el entorno, usa `.venv\Scripts\python.exe` en vez de `python`.
@@ -113,7 +113,7 @@ Una foto desde arriba no ve el daño de abajo. La bandeja se fotografía dos vec
 | `conf_usada`, `iou_usado` | Umbrales de confianza y de NMS |
 | `detecciones_json` | Todas las cajas: clase, confianza, categoría y motivo si no se contó |
 
-- Solo el jefe de planta emite el certificado; queda registrado quién y cuándo.
+- Solo el admin aprueba y emite el certificado; queda registrado quién y cuándo.
 - Descargas: JSON de detecciones por análisis y CSV por lote (cada cara, el consolidado y los datos de auditoría).
 - Las bases antiguas se actualizan solas al iniciar la web.
 
@@ -162,37 +162,62 @@ Una foto desde arriba no ve el daño de abajo. La bandeja se fotografía dos vec
 
 ### Flujo de un lote
 ```
-Operador recibe el lote  ->  YOLO lo analiza   ->  Jefe de planta valida   ->  Certificado AV-2026-XXXXXX
-(bandeja A/B, foto o video)  en segundo plano      y aprueba (firma)           verificable en /verificar
+Trabajador recibe el lote  ->  YOLO lo analiza   ->  Admin revisa y aprueba   ->  Certificado AV-2026-XXXXXX
+(bandeja A/B, foto o video)    en segundo plano      (firma con su nombre)        verificable en /verificar
 ```
 
 ### Roles (contraseña de demo: `demo1234`)
-| Rol | Cuenta | Qué hace |
+| Rol | Cuenta demo | Qué hace |
 |---|---|---|
-| Administrador | admin@applevision.demo | Empresas, planes, usuarios e ingreso mensual |
-| Jefe de planta | jefe@losrobles.demo | Valida, aprueba o rechaza lotes y emite certificados |
-| Operador | operador@losrobles.demo | Recibe lotes y sube bandejas, fotos o videos |
-| Productor | productor@elmanzano.demo | Ve sus lotes y hace análisis rápidos según su plan |
-| Exportadora | comercial@andesfruit.demo | Ve los lotes certificados a su nombre |
+| Administrador | admin@losrobles.demo | Panel con datos reales, ve todos los lotes, **aprueba o rechaza con su firma**, emite certificados, gestiona usuarios y empresas, y también puede recibir lotes |
+| Trabajador | trabajador@losrobles.demo | Recibe lotes y sube muestras (bandeja cara A/B, foto o video); ve solo los lotes de su planta |
 | Público | — | Verifica certificados en `/verificar` |
 
-### Planes
-| Plan | Precio (CLP + IVA) | Incluye |
-|---|---|---|
-| Packing | $290.000/mes por línea + $1.500.000 de instalación | Foto y video ilimitados, certificados, CSV |
-| Productor Básico | Gratis | 10 análisis de foto al mes |
-| Productor Pro | $9.990/mes (pago con Webpay) | 300 análisis al mes y CSV |
-| Exportadora | $190.000/mes | Lotes certificados y CSV |
+- El jefe de planta y el operador de versiones anteriores pasan a admin y trabajador al iniciar la web.
+- Productor, exportadora y pagos con Webpay están **desactivados**: no hay ingreso ni rutas (responden 404). Los productores y exportadoras siguen como datos de cada lote. El código queda en `rutas_productor.py`, `rutas_exportador.py` y `rutas_pagos.py`, sin registrar.
+- Hay un segundo trabajador demo (`trabajador@valleverde.demo`, de otra planta) para probar que cada trabajador ve solo su planta.
 
-- **Webpay:** sin configurar, usa el ambiente de integración, sin cobros reales. Tarjeta de prueba: VISA `4051 8856 0044 6623`, CVV `123`; RUT `11.111.111-1`, clave `123`.
+### Panel del admin
+Todo el panel se filtra por período (**7, 30 o 90 días**) y se compara con el período anterior del mismo largo.
+
+| KPI | Para decidir | Meta (ajustable en `negocio.py`) |
+|---|---|---|
+| Manzanas contadas | Volumen recibido y su variación | — |
+| Fruta buena | Si la calidad de la fruta mejora o empeora (en puntos) | — |
+| Fruta que no pasa | Si hay que conversar con un productor antes de liquidar | En meta ≤ 5 % · Atención ≤ 10 % · Revisar > 10 % |
+| Lotes por aprobar | Si hay lotes atrasados esperando la firma | El más antiguo ≤ 12 h · Revisar > 24 h |
+| Error del conteo | Si se puede confiar en el modelo (contra tu conteo manual) | En meta ≤ 5 % · Revisar > 10 % |
+
+- **Gráficos:** volumen por día en un solo color, y fruta que no pasa por día en gris, con rojo solo para los días sobre el límite. Sobre 30 días se agrupa por semana. Cada gráfico tiene su tabla ("Ver datos en tabla").
+- **Calidad por productor:** ordenada del que más fruta trae que no pasa al que menos, con su estado. Es lo accionable para la liquidación.
+- **Registros:** lotes por aprobar con su tiempo de espera, últimos análisis y estado del sistema.
+
+### Paleta
+- Azul marino para la estructura y las acciones; **cobre**, el complementario del azul, solo en la marca y en el menú activo; verde, ámbar y rojo reservados para el semáforo, siempre con ícono y texto.
+- Fuente de verdad: `docs/diseno/tokens.json`, en modo claro y oscuro. Todo el texto cumple el contraste WCAG: el principal sobre 7:1, el secundario sobre 4,5:1 y los bordes de controles sobre 3:1. Se verifica con `python skills/design-tokens-palette/scripts/check_contrast.py docs/diseno/tokens.json`.
+- Los colores del semáforo pasan la validación de daltonismo (protanopía, deuteranopía y tritanopía) en los dos modos.
+
+### Base de datos
+| Situación | Motor |
+|---|---|
+| `DATABASE_URL` definida y responde | PostgreSQL (por ejemplo Supabase) |
+| Sin `DATABASE_URL` | SQLite en `web_data/applevision.db` |
+| `DATABASE_URL` definida pero no responde al iniciar | SQLite de respaldo; se avisa en la consola y en el panel del admin |
+
+- Supabase: *Project Settings → Database → Connection string* y pegarla en `.env` como `DATABASE_URL=postgresql://...`.
+- El esquema y las migraciones se aplican solos al iniciar, en los dos motores, sin perder datos.
+- `python -m src.web --reiniciar-demo` borra las tablas de la base configurada (también en PostgreSQL).
+- Las pruebas corren todo también contra un PostgreSQL embebido: `pip install -r requirements-dev.txt`.
+
+### Otros
 - **S3:** si `s3_bucket` está configurado, sube los resultados; si no, quedan en `web_data/`.
-- **Seguridad:** contraseñas con hash, CSRF, acceso por rol y 404 para lotes de otra empresa.
+- **Seguridad:** contraseñas con hash, CSRF, acceso por rol y 404 para lotes de otra planta.
 - **Producción:** usar un servidor WSGI (por ejemplo waitress), HTTPS y `--sin-demo`.
 
 | Variable de entorno | Uso |
 |---|---|
+| `DATABASE_URL` | PostgreSQL / Supabase (vacía = SQLite local) |
 | `APPLEVISION_DATOS`, `APPLEVISION_SECRET`, `APPLEVISION_DEMO=0` | Carpeta de datos, clave de sesión, desactivar la demo |
-| `WEBPAY_AMBIENTE`, `WEBPAY_CODIGO_COMERCIO`, `WEBPAY_API_KEY`, `APPLEVISION_URL_PUBLICA` | Pagos en producción (la URL debe ser HTTPS) |
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` | Respaldo en S3 |
 
 ## Configuración (`config.yaml`)
@@ -208,19 +233,21 @@ Operador recibe el lote  ->  YOLO lo analiza   ->  Jefe de planta valida   ->  C
 ## Estructura
 ```
 src/vision/     detector, modelos (carga única y ONNX), calidad, clasificador, validadores
-src/web/        plataforma Flask + SQLite (db.py: esquema y vistas v_muestras / v_lotes)
+src/web/        plataforma Flask + PostgreSQL o SQLite (db.py: motor, esquema, migraciones y vistas)
 src/app.py      app de escritorio
 scripts/        preparar, auditar etiquetas, entrenar, calibrar, exportar e instalar el modelo
 data/01_raw/    datasets originales, correcciones_etiquetas/ y negativos/
 images/         dataset unificado (train / valid / test)
-tests/          96 pruebas
+tests/          125 pruebas
 models/         best.pt y exportados (no van a git)
 ```
 
 ## Pruebas
 | Archivo | Pruebas | Cubre |
 |---|---:|---|
-| `test_web.py` | 48 | Roles, permisos, flujo del lote, bandejas con peor cara, calidad de foto, auditoría, CSV, Webpay, migración |
+| `test_web.py` | 34 | 2 roles y permisos, aislamiento por planta, flujo del lote con firma del admin, bandejas con peor cara, calidad de foto, auditoría, CSV, panel del admin, migración |
+| `test_postgres.py` | 39 | Las 34 de `test_web.py` sobre PostgreSQL real, migración de roles, respaldo a SQLite y traducción del SQL |
+| `test_graficos_panel.py` | 4 | Agrupación por día o semana, barras sobre el límite, tendencias y metas del panel |
 | `test_conteo_foto.py` | 12 | Manzanas cortadas, duplicadas y en primer plano |
 | `test_calidad.py` | 7 | Foto nítida, borrosa, movida y oscura |
 | `test_modelos.py` | 7 | Carga única, recarga, ONNX y vuelta al `.pt` |
@@ -251,7 +278,7 @@ models/         best.pt y exportados (no van a git)
 | Preparación | Hecho; pendiente: datos propios de la recepción |
 | Modelamiento | YOLO de 2 clases (hecho); calificación con Random Forest / XGBoost (pendiente) |
 | Evaluación | mAP, recall, error de conteo y F1 de daño (hecho) |
-| Despliegue | App, web, ONNX y auditoría (hecho); modelos en S3 (pendiente) |
+| Despliegue | App, web con PostgreSQL / Supabase, ONNX y auditoría (hecho); modelos en S3 (pendiente) |
 
 ## Alcance y licencias
 - No clasifica variedad, no calcula peso y no controla actuadores.

@@ -58,6 +58,39 @@ def columnas(datos, cada: int = 1, porcentaje: bool = False) -> dict:
     return {"barras": barras, "marcas": [{"pct": 100.0 * m / tope, "texto": num(m) + sufijo} for m in marcas]}
 
 
+def tramos(dias: int, por_dia: dict, hoy: date = None) -> list:
+    """Agrupa {fecha_iso: {"total", "no_pasa", "n"}} en tramos para graficar el período.
+
+    Hasta 30 días: un tramo por día. Más: un tramo por semana (13 columnas para 90 días), para que el
+    gráfico no se vuelva un peine ilegible. Devuelve [{"etiqueta", "total", "no_pasa", "n", "titulo"}]."""
+    fechas = dias_recientes(dias, hoy)
+    paso = 1 if dias <= 30 else 7
+    grupos = [fechas[max(0, i - paso + 1):i + 1] for i in range(len(fechas) - 1, -1, -paso)][::-1]
+    salida = []
+    for grupo in grupos:
+        filas = [por_dia.get(d.isoformat(), {}) for d in grupo]
+        total = sum(f.get("total") or 0 for f in filas)
+        etiqueta = etiqueta_dia(grupo[0] if paso > 1 else grupo[-1])
+        salida.append({"etiqueta": etiqueta, "titulo": ("Semana del " + etiqueta) if paso > 1 else etiqueta,
+                       "total": total, "no_pasa": sum(f.get("no_pasa") or 0 for f in filas),
+                       "n": sum(f.get("n") or 0 for f in filas)})
+    return salida
+
+
+def columnas_umbral(datos, umbral: float, cada: int = 1) -> dict:
+    """Columnas de énfasis para un porcentaje: datos [(etiqueta, valor % o None, tip)].
+
+    Las barras sobre `umbral` se destacan (clase "destacada"); las demás son contexto en gris.
+    Un tramo sin datos (None) no dibuja barra. El eje se ajusta al dato, con el umbral siempre visible."""
+    valores = [v for _, v, _ in datos if v is not None]
+    tope, marcas = escala(max(valores + [umbral * 1.25]))
+    barras = [{"etiqueta": e, "valor": v, "pct": 0.0 if v is None else min(100.0 * v / tope, 100.0), "tip": tip,
+               "vacia": v is None, "destacada": v is not None and v > umbral,
+               "mostrar": _mostrar_etiqueta(i, len(datos), cada)} for i, (e, v, tip) in enumerate(datos)]
+    return {"barras": barras, "marcas": [{"pct": 100.0 * m / tope, "texto": f"{num(m)} %"} for m in marcas],
+            "ref": {"pct": 100.0 * umbral / tope, "texto": f"Revisar sobre {num(umbral)} %"}}
+
+
 def apiladas(datos, cada: int = 1) -> dict:
     """datos: [(etiqueta, {'buena': n, 'detalle': n, 'no_pasa': n})] -> columnas apiladas por categoría."""
     totales = [sum(int(v.get(c, 0) or 0) for c, _, _ in CATEGORIAS) for _, v in datos]

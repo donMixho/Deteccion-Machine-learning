@@ -3,7 +3,7 @@ from flask import Blueprint, render_template, request
 
 from src.web import graficos
 from src.web.db import uno
-from src.web.negocio import ROLES
+from src.web.negocio import ROLES_ACTIVOS
 
 bp = Blueprint("publico", __name__)
 
@@ -18,7 +18,7 @@ METRICAS_MODELO = [
 
 @bp.route("/")
 def inicio():
-    return render_template("publico/inicio.html", roles=ROLES,
+    return render_template("publico/inicio.html", roles=ROLES_ACTIVOS,
                            metricas=METRICAS_MODELO)
 
 

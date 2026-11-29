@@ -3,6 +3,8 @@
     python -m src.web                     # http://127.0.0.1:5000 (crea datos de demo la primera vez)
     python -m src.web --reiniciar-demo    # borra la base y vuelve a crear los datos de demo
     python -m src.web --host 0.0.0.0      # accesible desde otros equipos de la red (p. ej. un celular)
+
+Base de datos: con DATABASE_URL (PostgreSQL / Supabase) se usa esa; si no, SQLite en web_data/.
 """
 import argparse
 import os
@@ -27,8 +29,15 @@ def main() -> None:
 
     if args.reiniciar_demo:
         app = create_app()
-        reiniciar(app.config["DATOS"])
+        if app.config["DB_MOTOR"] == "postgresql":
+            print("AVISO: --reiniciar-demo borra TODAS las tablas de la base PostgreSQL de DATABASE_URL.")
+        reiniciar(app.config["DB_RUTA"], app.config["DATOS"])
     app = create_app()
+    if app.config["DB_MOTOR"] == "postgresql":
+        print("Base de datos: PostgreSQL (DATABASE_URL)")
+    else:
+        print("Base de datos: SQLite local" + (" (RESPALDO: DATABASE_URL no respondió)" if app.config["DB_RESPALDO"]
+                                               else f" ({app.config['DB_RUTA']})"))
 
     if app.config["DEMO"]:
         print("Preparando datos de demostración (solo la primera vez; analiza fotos reales con el modelo)...")

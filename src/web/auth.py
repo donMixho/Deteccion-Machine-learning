@@ -1,4 +1,8 @@
-"""Ingreso, salida, acceso rápido de demostración y control de acceso por rol."""
+"""Ingreso, salida, acceso rápido de demostración y control de acceso por rol.
+
+Solo los roles activos (admin y trabajador) pueden ingresar. Los usuarios con roles legados
+(productor, exportador) existen en bases anteriores pero no tienen acceso.
+"""
 import secrets
 from functools import wraps
 
@@ -7,27 +11,25 @@ from flask import (Blueprint, abort, current_app, flash, g, redirect, render_tem
 from werkzeug.security import check_password_hash
 
 from src.web.db import ejecutar, uno
-from src.web.negocio import ahora_iso
+from src.web.negocio import ROLES_ACTIVOS, ahora_iso
 
 bp = Blueprint("auth", __name__)
 
 INICIO_POR_ROL = {
     "admin": "admin.panel",
-    "jefe_planta": "planta.panel",
-    "operador": "planta.turno",
-    "productor": "productor.panel",
-    "exportador": "exportador.panel",
+    "trabajador": "planta.turno",
 }
 
 
 def usuario_actual():
     if "usuario" not in g:
         uid = session.get("uid")
-        g.usuario = uno(
+        usuario = uno(
             """SELECT u.*, e.nombre AS empresa_nombre, e.tipo AS empresa_tipo, e.plan AS empresa_plan,
                       e.lineas AS empresa_lineas
                FROM usuarios u JOIN empresas e ON e.id = u.empresa_id
                WHERE u.id = ? AND u.activo = 1 AND e.activa = 1""", (uid,)) if uid else None
+        g.usuario = usuario if usuario is not None and usuario["rol"] in ROLES_ACTIVOS else None
     return g.usuario
 
 
@@ -79,12 +81,13 @@ def ingresar():
     if usuario_actual() is not None and request.method == "GET":
         return redirect(url_inicio(usuario_actual()))
     if request.method == "POST":
-        email = request.form.get("email", "").strip()
+        email = request.form.get("email", "").strip().lower()
         clave = request.form.get("clave", "")
         usuario = uno("""SELECT u.* FROM usuarios u JOIN empresas e ON e.id = u.empresa_id
-                         WHERE u.email = ? AND u.activo = 1 AND e.activa = 1""", (email,))
-        if usuario is None or not check_password_hash(usuario["clave_hash"], clave):
-            flash("Correo o contraseña incorrectos.", "error")
+                         WHERE lower(u.email) = ? AND u.activo = 1 AND e.activa = 1""", (email,))
+        if (usuario is None or usuario["rol"] not in ROLES_ACTIVOS
+                or not check_password_hash(usuario["clave_hash"], clave)):
+            flash("Correo o contraseña incorrectos.", "error")   # mismo mensaje: no revela qué falló
             return render_template("publico/ingresar.html", email=email), 401
         iniciar_sesion(usuario)
         return redirect(_destino_seguro(request.args.get("next")) or url_inicio(usuario_actual()))

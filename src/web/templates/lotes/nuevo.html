@@ -17,6 +17,15 @@
       <section class="tarjeta">
         <div class="tarjeta-cab"><div><h2>1 · Datos del lote</h2><p>Quién entrega, qué variedad y en qué línea se procesa.</p></div></div>
         <div class="campos">
+          {% if packings %}
+          <div class="campo">
+            <label for="packing_id">Packing que recibe</label>
+            <select id="packing_id" name="packing_id" required>
+              <option value="">Elige el packing…</option>
+              {% for p in packings %}<option value="{{ p.id }}"{% if form.get('packing_id') == p.id|string %} selected{% endif %}>{{ p.nombre }}</option>{% endfor %}
+            </select>
+          </div>
+          {% endif %}
           <div class="campo">
             <label for="productor_id">Productor</label>
             <select id="productor_id" name="productor_id" required>
@@ -30,7 +39,7 @@
               <option value="">Sin asignar</option>
               {% for e in exportadoras %}<option value="{{ e.id }}"{% if form.get('exportadora_id') == e.id|string %} selected{% endif %}>{{ e.nombre }}</option>{% endfor %}
             </select>
-            <div class="ayuda">Verá el lote cuando el jefe de planta lo apruebe.</div>
+            <div class="ayuda">Queda registrada en el lote y en su certificado.</div>
           </div>
           <div class="campo">
             <label for="variedad">Variedad</label>

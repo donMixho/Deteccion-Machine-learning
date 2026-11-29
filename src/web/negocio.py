@@ -8,19 +8,21 @@ import string
 from datetime import datetime
 
 # ---------------------------------------------------------------- roles
-# tipo_empresa: a qué clase de empresa pertenece un usuario con ese rol
+# Dos roles con acceso: admin y trabajador. productor y exportador quedan como roles legados
+# (usuarios de bases anteriores) sin acceso: sus empresas siguen siendo datos de los lotes.
+# tipos_empresa: a qué clase de empresa puede pertenecer un usuario con ese rol.
 ROLES = {
-    "admin": {"nombre": "Administrador", "tipo_empresa": "plataforma",
-              "descripcion": "Equipo AppleVision: empresas, usuarios, planes y métricas del negocio."},
-    "jefe_planta": {"nombre": "Jefe de planta", "tipo_empresa": "packing",
-                    "descripcion": "Valida el conteo, aprueba lotes, emite certificados y gestiona operadores."},
-    "operador": {"nombre": "Operador de línea", "tipo_empresa": "packing",
-                 "descripcion": "Recibe lotes y sube la foto o el video de la línea para analizarlos."},
-    "productor": {"nombre": "Productor", "tipo_empresa": "productor",
-                  "descripcion": "Ve sus lotes con evidencia y hace análisis rápidos de fotos."},
-    "exportador": {"nombre": "Exportadora", "tipo_empresa": "exportadora",
-                   "descripcion": "Ve los lotes certificados de sus proveedores y verifica certificados."},
+    "admin": {"nombre": "Administrador", "tipos_empresa": ("packing", "plataforma"), "activo": True,
+              "descripcion": "Panel con los datos reales de la planta, valida y aprueba lotes con su firma, "
+                             "emite certificados y gestiona usuarios y empresas."},
+    "trabajador": {"nombre": "Trabajador", "tipos_empresa": ("packing",), "activo": True,
+                   "descripcion": "Recibe lotes y sube las muestras: bandejas (cara A y cara B), fotos o videos."},
+    "productor": {"nombre": "Productor (sin acceso)", "tipos_empresa": ("productor",), "activo": False,
+                  "descripcion": "Rol de versiones anteriores. Su acceso a la web está desactivado."},
+    "exportador": {"nombre": "Exportadora (sin acceso)", "tipos_empresa": ("exportadora",), "activo": False,
+                   "descripcion": "Rol de versiones anteriores. Su acceso a la web está desactivado."},
 }
+ROLES_ACTIVOS = {clave: rol for clave, rol in ROLES.items() if rol["activo"]}
 
 TIPOS_EMPRESA = {
     "plataforma": "Plataforma",
@@ -50,7 +52,7 @@ BENEFICIOS = {
                          "Verificación de certificados"],
     "productor_pro": ["Todo lo del plan Básico", "300 análisis de foto al mes", "Descarga de reportes CSV"],
     "packing": ["Análisis de video y foto ilimitado", "Panel de planta y validación de conteo",
-                "Certificados verificables por lote", "Usuarios ilimitados (jefes y operadores)"],
+                "Certificados verificables por lote", "Usuarios ilimitados (administradores y trabajadores)"],
     "exportadora": ["Lotes certificados de sus proveedores", "Consolidado por variedad y packing",
                     "Verificación y descarga CSV"],
 }
@@ -68,6 +70,26 @@ def con_iva(neto: int) -> dict:
     """Desglose en pesos enteros (Webpay cobra CLP sin decimales)."""
     iva = round(neto * IVA)
     return {"neto": neto, "iva": iva, "total": neto + iva}
+
+
+# ---------------------------------------------------------------- metas del panel del admin
+# Supuestos iniciales: ajustarlos con el área de calidad de cada planta. Cada KPI se lee contra su meta:
+#   valor <= META -> "En meta" · META < valor <= MAX -> "Atención" · valor > MAX -> "Revisar".
+NO_PASA_META, NO_PASA_MAX = 5.0, 10.0                 # % de fruta que no pasa en el período
+ERROR_CONTEO_META, ERROR_CONTEO_MAX = 5.0, 10.0       # % de error del modelo contra el conteo manual
+ESPERA_APROBACION_META_H, ESPERA_APROBACION_MAX_H = 12, 24   # horas que espera el lote más antiguo
+PERIODOS_PANEL = {7: "7 días", 30: "30 días", 90: "90 días"}
+
+
+def semaforo(valor, meta, maximo) -> dict:
+    """Estado de un KPI donde menos es mejor. Siempre con ícono y texto, nunca solo color."""
+    if valor is None:
+        return {"clave": "sin_datos", "texto": "Sin datos", "icono": "info"}
+    if valor <= meta:
+        return {"clave": "ok", "texto": "En meta", "icono": "check"}
+    if valor <= maximo:
+        return {"clave": "atencion", "texto": "Atención", "icono": "alerta"}
+    return {"clave": "revisar", "texto": "Revisar", "icono": "x"}
 
 
 VARIEDADES = ["Gala", "Fuji", "Cripps Pink", "Granny Smith", "Red Delicious", "Braeburn"]
@@ -154,16 +176,11 @@ def codigo_lote(lote_id: int, anio: int = None) -> str:
 
 
 def puede_ver_lote(usuario, lote) -> bool:
-    """Regla de acceso a un lote según el rol (el admin ve todo, como soporte)."""
+    """El admin ve todos los lotes; el trabajador, los de su planta; los roles legados, ninguno."""
     if usuario is None or lote is None:
         return False
-    rol, empresa = usuario["rol"], usuario["empresa_id"]
-    if rol == "admin":
+    if usuario["rol"] == "admin":
         return True
-    if rol in ("jefe_planta", "operador"):
-        return lote["packing_id"] == empresa
-    if rol == "productor":
-        return lote["productor_id"] == empresa
-    if rol == "exportador":
-        return lote["exportadora_id"] == empresa and lote["estado"] == "aprobado"
+    if usuario["rol"] == "trabajador":
+        return lote["packing_id"] == usuario["empresa_id"]
     return False

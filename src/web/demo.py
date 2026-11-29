@@ -1,4 +1,4 @@
-"""Datos de demostración: empresas, una cuenta por rol y lotes analizados con el modelo REAL.
+"""Datos de demostración: empresas, una cuenta por rol (admin y trabajador) y lotes analizados con el modelo REAL.
 
 Las fotos salen de images/test (dataset del proyecto) y el "conteo manual" de los lotes
 aprobados es el número de manzanas etiquetadas en esas fotos: así el error de conteo
@@ -15,7 +15,7 @@ import cv2
 from src.utils.config import RAIZ
 from src.vision.modelos import sha256_archivo
 from src.web.analisis import ColaAnalisis, recalcular_estado_lote
-from src.web.db import conectar
+from src.web.db import conectar, reiniciar as reiniciar_bd
 from src.web.negocio import SENSIBILIDADES, codigo_lote, nuevo_certificado
 from werkzeug.security import generate_password_hash
 
@@ -24,19 +24,16 @@ TEST = RAIZ / "images" / "test"
 
 # Una cuenta por rol (las muestra la pantalla de ingreso en modo demo)
 CUENTAS_DEMO = {
-    "admin": {"email": "admin@applevision.demo", "nombre": "Camila Rojas", "empresa": "AppleVision Chile"},
-    "jefe_planta": {"email": "jefe@losrobles.demo", "nombre": "Jorge Muñoz", "empresa": "Packing Los Robles"},
-    "operador": {"email": "operador@losrobles.demo", "nombre": "Daniela Soto", "empresa": "Packing Los Robles"},
-    "productor": {"email": "productor@elmanzano.demo", "nombre": "Pedro Fuentes", "empresa": "Agrícola El Manzano"},
-    "exportador": {"email": "comercial@andesfruit.demo", "nombre": "Valentina Díaz",
-                   "empresa": "Exportadora Andes Fruit"},
+    "admin": {"email": "admin@losrobles.demo", "nombre": "Jorge Muñoz", "empresa": "Packing Los Robles"},
+    "trabajador": {"email": "trabajador@losrobles.demo", "nombre": "Daniela Soto", "empresa": "Packing Los Robles"},
 }
-OTRAS_CUENTAS = [  # para mostrar que cada empresa ve solo lo suyo y el flujo de cambio de plan
-    {"rol": "productor", "email": "productor@santarosa.demo", "nombre": "Rosa Pérez", "empresa": "Agrícola Santa Rosa"},
+OTRAS_CUENTAS = [  # un trabajador de otra planta: muestra que cada trabajador ve solo los lotes de su planta
+    {"rol": "trabajador", "email": "trabajador@valleverde.demo", "nombre": "Rosa Pérez",
+     "empresa": "Packing Valle Verde"},
 ]
 
+# Productores y exportadoras son datos de los lotes (quién entrega y a quién va); no tienen cuenta.
 EMPRESAS = [  # (nombre, tipo, plan, líneas, región)
-    ("AppleVision Chile", "plataforma", "interno", 1, "Metropolitana"),
     ("Packing Los Robles", "packing", "packing", 2, "Maule"),
     ("Packing Valle Verde", "packing", "packing", 3, "O'Higgins"),
     ("Agrícola El Manzano", "productor", "productor_pro", 1, "Maule"),
@@ -58,13 +55,6 @@ LOTES = [
     (2, "Agrícola El Manzano", "Exportadora Andes Fruit", "Red Delicious", 1, 16, ["as_apple--156-", "as_apple--129-"], "por_aprobar"),
     (1, "Agrícola Los Aromos", "Exportadora Andes Fruit", "Gala", 2, 14, ["mp4-0018_", "as_apple--13-"], "por_aprobar"),
     (0, "Agrícola El Manzano", "Exportadora Andes Fruit", "Fuji", 1, 8, [], "recepcionado"),
-]
-ANALISIS_RAPIDOS = [  # (empresa, días atrás, foto)
-    ("Agrícola El Manzano", 5, "as_apple--159-"),
-    ("Agrícola El Manzano", 1, "as_apple--113-"),
-    ("Agrícola Santa Rosa", 7, "as_apple--178-"),
-    ("Agrícola Santa Rosa", 3, "as_apple--176-"),
-    ("Agrícola Santa Rosa", 2, "as_apple--173-"),
 ]
 
 
@@ -101,10 +91,9 @@ def video_cinta_demo(destino: Path, fps: int = 8):
     return destino
 
 
-def reiniciar(datos: Path) -> None:
-    """Borra la base y los archivos de la plataforma (solo dentro de la carpeta de datos)."""
-    for nombre in ("applevision.db", "applevision.db-wal", "applevision.db-shm"):
-        (datos / nombre).unlink(missing_ok=True)
+def reiniciar(destino_bd, datos: Path) -> None:
+    """Borra la base (SQLite o PostgreSQL) y los archivos de la plataforma (solo dentro de la carpeta de datos)."""
+    reiniciar_bd(destino_bd)
     shutil.rmtree(datos / "analisis", ignore_errors=True)
 
 
@@ -136,7 +125,7 @@ def sembrar(db_ruta: Path, datos: Path, analizador=None, avisar=print) -> bool:
         con.commit()
 
         cola = ColaAnalisis(db_ruta, datos, analizador=analizador, sincrona=True) if analizador else None
-        operador, jefe = usuarios[CUENTAS_DEMO["operador"]["email"]], usuarios[CUENTAS_DEMO["jefe_planta"]["email"]]
+        trabajador, admin = usuarios[CUENTAS_DEMO["trabajador"]["email"]], usuarios[CUENTAS_DEMO["admin"]["email"]]
         packing = empresas["Packing Los Robles"]
 
         def analizar(archivo: Path, lote_id, empresa_id, usuario_id, momento: datetime, nombre: str):
@@ -165,7 +154,7 @@ def sembrar(db_ruta: Path, datos: Path, analizador=None, avisar=print) -> bool:
                 """INSERT INTO lotes (codigo, packing_id, productor_id, exportadora_id, variedad, bins, linea,
                                       creado_por, creado_en) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (uuid.uuid4().hex, packing, empresas[productor], empresas[exportadora], variedad, bins, linea,
-                 operador, iso(momento)))
+                 trabajador, iso(momento)))
             lote_id = cur.lastrowid
             con.execute("UPDATE lotes SET codigo = ? WHERE id = ?",
                         (codigo_lote(lote_id, momento.year), lote_id))
@@ -181,13 +170,13 @@ def sembrar(db_ruta: Path, datos: Path, analizador=None, avisar=print) -> bool:
                         video = video_cinta_demo(carpeta / "cinta_demo.mp4")
                         if video is None:
                             continue
-                        analizar(video, lote_id, packing, operador, momento + timedelta(minutes=5 + k),
+                        analizar(video, lote_id, packing, trabajador, momento + timedelta(minutes=5 + k),
                                  f"cinta_linea{linea}.mp4")
                         shutil.rmtree(carpeta, ignore_errors=True)
                         manual = None   # sin conteo manual de referencia para el video
                     else:
                         foto = _foto_test(nombre)
-                        analizar(foto, lote_id, packing, operador, momento + timedelta(minutes=5 + k),
+                        analizar(foto, lote_id, packing, trabajador, momento + timedelta(minutes=5 + k),
                                  f"linea{linea}_bin{k + 1}.jpg")
                         if manual is not None:
                             manual += etiquetas_en(foto)
@@ -199,26 +188,13 @@ def sembrar(db_ruta: Path, datos: Path, analizador=None, avisar=print) -> bool:
                                observacion = ?, revisado_por = ?, revisado_en = ? WHERE id = ?""",
                             (nuevo_certificado(momento.year), manual or None,
                              "Conteo manual = manzanas etiquetadas en las fotos del lote." if manual else None,
-                             jefe, revisado, lote_id))
+                             admin, revisado, lote_id))
             elif estado == "rechazado" and cola:
                 con.execute("""UPDATE lotes SET estado = 'rechazado', observacion = ?, revisado_por = ?,
                                revisado_en = ? WHERE id = ?""",
                             ("Foto tomada con poca luz y fruta apilada: repetir con el lote en la cinta.",
-                             jefe, revisado, lote_id))
+                             admin, revisado, lote_id))
             con.commit()
-
-        if cola:
-            for n, (empresa, dias, nombre) in enumerate(ANALISIS_RAPIDOS, start=1):
-                usuario = next(usuarios[c["email"]] for c in cuentas if c["empresa"] == empresa)
-                avisar(f"  Análisis rápido de {empresa}...")
-                analizar(_foto_test(nombre), None, empresas[empresa], usuario,
-                         (ahora - timedelta(days=dias)).replace(hour=17, minute=30), f"foto_bin_{n}.jpg")
-
-        con.execute("""INSERT INTO solicitudes (empresa_id, usuario_id, plan_solicitado, creada_en)
-                       VALUES (?, ?, 'productor_pro', ?)""",
-                    (empresas["Agrícola Santa Rosa"], usuarios["productor@santarosa.demo"],
-                     iso(ahora - timedelta(hours=20))))
-        con.commit()
         return True
     finally:
         con.close()

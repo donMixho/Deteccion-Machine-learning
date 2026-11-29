@@ -1,4 +1,8 @@
-"""Lotes y análisis: vistas compartidas por todos los roles, filtradas según quién mira."""
+"""Lotes y análisis.
+
+- admin: ve todos los lotes, recibe lotes, sube muestras y es el ÚNICO que aprueba (firma) o rechaza.
+- trabajador: ve los lotes de su planta, recibe lotes y sube muestras (bandeja A/B, foto o video).
+"""
 import csv
 import io
 import json
@@ -25,14 +29,11 @@ bp = Blueprint("lotes", __name__)
 # ------------------------------------------------------------------ utilidades
 def filtro_lotes(usuario):
     """(condición SQL, parámetros) con los lotes que el usuario puede ver."""
-    rol, empresa = usuario["rol"], usuario["empresa_id"]
-    if rol == "admin":
+    if usuario["rol"] == "admin":
         return "1 = 1", []
-    if rol in ("jefe_planta", "operador"):
-        return "packing_id = ?", [empresa]
-    if rol == "productor":
-        return "productor_id = ?", [empresa]
-    return "exportadora_id = ? AND estado = 'aprobado'", [empresa]
+    if usuario["rol"] == "trabajador":
+        return "packing_id = ?", [usuario["empresa_id"]]
+    return "1 = 0", []
 
 
 def lote_visible(lote_id: int):
@@ -55,8 +56,11 @@ def analisis_visible(analisis_id: int):
 
 
 def puede_editar_lote(usuario, lote) -> bool:
-    return (usuario["rol"] in ("jefe_planta", "operador") and lote["packing_id"] == usuario["empresa_id"]
-            and lote["estado"] != "aprobado")
+    """Subir o borrar muestras: admin en cualquier lote, trabajador en los de su planta; nunca si está aprobado."""
+    if lote["estado"] == "aprobado":
+        return False
+    return usuario["rol"] == "admin" or (usuario["rol"] == "trabajador"
+                                         and lote["packing_id"] == usuario["empresa_id"])
 
 
 def guardar_subida(archivo, etiqueta=""):
@@ -185,8 +189,8 @@ def lista():
 def exportar_csv():
     usuario = usuario_actual()
     if not PLANES[usuario["empresa_plan"]]["csv"]:
-        flash("La descarga CSV es parte del plan Pro.", "info")
-        return redirect(url_for("productor.plan"))
+        flash("Tu plan no incluye la descarga CSV.", "info")
+        return redirect(url_for("lotes.lista"))
     lotes, _, _ = _consulta_lista(usuario)
     salida = io.StringIO()
     escritor = csv.writer(salida, delimiter=";")   # ';' para Excel en español
@@ -205,21 +209,30 @@ def exportar_csv():
 
 # ------------------------------------------------------------------ recepción
 @bp.route("/lotes/nuevo", methods=["GET", "POST"])
-@rol_requerido("jefe_planta", "operador")
+@rol_requerido("admin", "trabajador")
 def nuevo():
     usuario = usuario_actual()
     productores = todos("SELECT id, nombre FROM empresas WHERE tipo = 'productor' AND activa = 1 ORDER BY nombre")
     exportadoras = todos("SELECT id, nombre FROM empresas WHERE tipo = 'exportadora' AND activa = 1 ORDER BY nombre")
-    lineas = max(int(usuario["empresa_lineas"] or 1), 1)
+    # El lote lo recibe el packing del usuario. Un admin de la plataforma (sin packing propio) elige cuál.
+    propio = usuario["empresa_tipo"] == "packing"
+    packings = [] if propio else todos(
+        "SELECT id, nombre, lineas FROM empresas WHERE tipo = 'packing' AND activa = 1 ORDER BY nombre")
+    lineas = max(int(usuario["empresa_lineas"] or 1), 1) if propio else max([p["lineas"] for p in packings] or [1])
     form = request.form if request.method == "POST" else {}
+    contexto = dict(productores=productores, exportadoras=exportadoras, packings=packings, lineas=lineas,
+                    niveles=NIVELES_SENSIBILIDAD, variedades=VARIEDADES, linea_defecto=LINEA_CONTEO_DEFECTO)
 
     if request.method == "POST":
+        packing_id = usuario["empresa_id"] if propio else _entero(form.get("packing_id"))
         productor_id = _entero(form.get("productor_id"))
         exportadora_id = _entero(form.get("exportadora_id"))
         variedad = form.get("variedad", "")
         linea = _entero(form.get("linea"), 1, lineas) or 1
         bins = _entero(form.get("bins"), 0, 10000) if form.get("bins") else None
         errores = []
+        if not propio and packing_id not in {p["id"] for p in packings}:
+            errores.append("Elige el packing que recibe la fruta.")
         if productor_id not in {p["id"] for p in productores}:
             errores.append("Elige el productor que entrega la fruta.")
         if exportadora_id is not None and exportadora_id not in {e["id"] for e in exportadoras}:
@@ -235,16 +248,14 @@ def nuevo():
         if errores:
             for e in errores:
                 flash(e, "error")
-            return render_template("lotes/nuevo.html", productores=productores, exportadoras=exportadoras,
-                                   lineas=lineas, form=form, niveles=NIVELES_SENSIBILIDAD,
-                                   variedades=VARIEDADES, linea_defecto=LINEA_CONTEO_DEFECTO), 400
+            return render_template("lotes/nuevo.html", form=form, **contexto), 400
 
         con = get_db()
         cur = con.execute(
             """INSERT INTO lotes (codigo, packing_id, productor_id, exportadora_id, variedad, bins, linea,
                                   creado_por, creado_en)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (uuid.uuid4().hex, usuario["empresa_id"], productor_id, exportadora_id, variedad, bins, linea,
+            (uuid.uuid4().hex, packing_id, productor_id, exportadora_id, variedad, bins, linea,
              usuario["id"], ahora_iso()))
         lote_id = cur.lastrowid
         con.execute("UPDATE lotes SET codigo = ? WHERE id = ?", (codigo_lote(lote_id), lote_id))
@@ -265,9 +276,7 @@ def nuevo():
             flash("Lote recibido. Sube una foto o un video para analizarlo.", "exito")
         return redirect(url_for("lotes.detalle", lote_id=lote_id))
 
-    return render_template("lotes/nuevo.html", productores=productores, exportadoras=exportadoras, lineas=lineas,
-                           form=form, niveles=NIVELES_SENSIBILIDAD, variedades=VARIEDADES,
-                           linea_defecto=LINEA_CONTEO_DEFECTO)
+    return render_template("lotes/nuevo.html", form=form, **contexto)
 
 
 # ------------------------------------------------------------------ detalle
@@ -289,7 +298,7 @@ def detalle(lote_id):
     return render_template(
         "lotes/detalle.html", lote=lote, analisis=analisis, revisor=revisor, seg_lote=graficos.segmentos(lote),
         editable=puede_editar_lote(usuario, lote), pendientes=pendientes, error_conteo=error_conteo,
-        puede_revisar=(usuario["rol"] == "jefe_planta" and lote["packing_id"] == usuario["empresa_id"]
+        puede_revisar=(usuario["rol"] == "admin"   # aprobar y firmar: solo el admin
                        and lote["estado"] in ("por_aprobar", "rechazado") and not pendientes and lote["total"] > 0),
         niveles=NIVELES_SENSIBILIDAD, linea_defecto=LINEA_CONTEO_DEFECTO,
         permite_video=PLANES[usuario["empresa_plan"]]["video"], bandejas=bandejas,
@@ -311,7 +320,7 @@ def _bandejas(lote_id: int) -> list:
 
 
 @bp.route("/lotes/<int:lote_id>/bandeja", methods=["POST"])
-@rol_requerido("jefe_planta", "operador")
+@rol_requerido("admin", "trabajador")
 def agregar_bandeja(lote_id):
     usuario = usuario_actual()
     lote = lote_visible(lote_id)
@@ -386,7 +395,7 @@ def detecciones(analisis_id):
 
 
 @bp.route("/lotes/<int:lote_id>/analisis", methods=["POST"])
-@rol_requerido("jefe_planta", "operador")
+@rol_requerido("admin", "trabajador")
 def agregar_analisis(lote_id):
     usuario = usuario_actual()
     lote = lote_visible(lote_id)
@@ -406,7 +415,7 @@ def agregar_analisis(lote_id):
 
 
 @bp.route("/lotes/<int:lote_id>/revisar", methods=["POST"])
-@rol_requerido("jefe_planta")
+@rol_requerido("admin")   # la aprobación y su firma (revisado_por) son exclusivas del admin
 def revisar(lote_id):
     usuario = usuario_actual()
     lote = lote_visible(lote_id)
@@ -443,7 +452,7 @@ def revisar(lote_id):
         con.execute("""UPDATE lotes SET estado = 'rechazado', conteo_manual = ?, observacion = ?, revisado_por = ?,
                        revisado_en = ? WHERE id = ?""", (manual, observacion, usuario["id"], ahora_iso(), lote_id))
         con.commit()
-        flash("Lote rechazado. El operador puede subir un nuevo análisis.", "info")
+        flash("Lote rechazado. El trabajador puede subir un nuevo análisis.", "info")
     else:
         abort(400)
     return redirect(url_for("lotes.detalle", lote_id=lote_id))
@@ -474,7 +483,7 @@ def eliminar_analisis(analisis_id):
             abort(403)
         destino = url_for("lotes.detalle", lote_id=a["lote_id"])
     else:
-        destino = url_for("productor.analisis")
+        destino = url_for("lotes.lista")
     ejecutar("DELETE FROM analisis WHERE id = ?", (analisis_id,))
     carpeta = (Path(current_app.config["DATOS"]) / a["archivo_entrada"]).parent
     if carpeta.parent == Path(current_app.config["DATOS"]) / "analisis":   # solo su propia carpeta
